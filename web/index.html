@@ -1,0 +1,1105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#14171c">
+<title>spark-monitor</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<style>
+  :root {
+    --bg: #0b0d10; --bar: #14171c; --raise: #1b1f26; --line: #242932; --text: #d6dae1; --dim: #8a929f;
+    --accent: #76b900;
+    /* status (fixed meaning: never used for data series) */
+    --good: #0aac23; --warn: #fbb315; --serious: #f18a59; --bad: #dc3c3d;
+    /* data series, dark-surface steps */
+    --s1: #338ced; --s2: #e76624; --grid: #303030; --track: #1f2f45;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 12px/1.2 ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace; overflow: hidden; }
+  button, select, input { font: inherit; color: inherit; }
+  svg.i { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+
+  /* ---------- toolbar ---------- */
+  #bar { position: relative; z-index: 20; height: 32px; display: flex; align-items: center; gap: 10px; padding: 0 8px 0 10px;
+    background: var(--bar); border-bottom: 1px solid var(--line); white-space: nowrap; user-select: none;
+    transition: transform .18s ease; }
+  #brand { display: flex; align-items: center; gap: 7px; font-weight: 600; letter-spacing: .02em; }
+  #dot { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); transition: background .2s; }
+  #dot.ok { background: var(--good); } #dot.wait { background: var(--warn); }
+  .stats { display: flex; gap: 10px; color: var(--dim); overflow: hidden; }
+  .chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 5px; border-radius: 4px; cursor: default; }
+  .chip b { color: var(--text); font-weight: 500; }
+  .chip .flag { display: none; font-size: 9px; font-style: normal; }
+  .chip.warn, .chip.bad { background: rgba(251,179,21,.12); }
+  .chip.bad { background: rgba(220,60,61,.16); }
+  .chip.warn .flag { display: inline; color: var(--warn); }
+  .chip.bad .flag { display: inline; color: var(--bad); }
+  .spacer { flex: 1; }
+  .ldot { width: 6px; height: 6px; border-radius: 50%; background: var(--dim); display: inline-block; }
+  .ldot.good { background: var(--good); } .ldot.warn { background: var(--warn); } .ldot.bad { background: var(--bad); }
+  .tb { display: inline-flex; align-items: center; justify-content: center; gap: 5px; background: transparent; border: 1px solid var(--line);
+    border-radius: 5px; height: 22px; min-width: 24px; padding: 0 6px; cursor: pointer; }
+  .tb:hover, select.tb:hover { border-color: var(--dim); }
+  .tb.on { border-color: var(--accent); color: var(--accent); }
+  select.tb { padding: 0 4px; background: var(--bar); }
+  #ctl { display: inline-flex; align-items: center; gap: 6px; color: var(--dim); }
+  #ctl .tag { border: 1px solid var(--warn); color: var(--warn); border-radius: 4px; padding: 1px 5px; }
+  #ctl button { border-color: var(--accent); color: var(--accent); }
+
+  /* menus */
+  .menu { position: absolute; top: 30px; right: 8px; z-index: 30; min-width: 220px; background: var(--raise); border: 1px solid var(--line);
+    border-radius: 8px; padding: 5px; box-shadow: 0 10px 30px rgba(0,0,0,.45); }
+  .menu .item { display: flex; align-items: center; justify-content: space-between; gap: 14px; width: 100%; padding: 7px 9px; border: 0;
+    background: transparent; border-radius: 5px; text-align: left; cursor: pointer; }
+  .menu .item:hover { background: #262b35; }
+  .menu .item kbd { color: var(--dim); font: inherit; }
+  .menu .sep { height: 1px; background: var(--line); margin: 5px 2px; }
+  .menu .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 9px; color: var(--dim); }
+  .menu .row select { background: var(--bar); border: 1px solid var(--line); border-radius: 5px; height: 22px; color: var(--text); }
+  .menu .note { color: var(--dim); padding: 2px 9px 6px; line-height: 1.4; white-space: normal; font-size: 11px; }
+
+  /* ---------- screen ---------- */
+  #view { position: absolute; top: 33px; left: 0; right: 0; bottom: 0; overflow: auto; display: grid; place-items: center; }
+  #view.native { place-items: start; }
+  canvas#screen { display: block; outline: none; image-rendering: auto; background: #000; touch-action: none; }
+  #hint { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 5; background: rgba(20,23,28,.92);
+    border: 1px solid var(--line); border-radius: 20px; padding: 7px 14px; color: var(--text); cursor: pointer; pointer-events: auto; }
+  #hint b { color: var(--accent); font-weight: 600; }
+  #banner { position: absolute; top: 44px; left: 50%; transform: translateX(-50%); z-index: 15; display: flex; align-items: center; gap: 10px;
+    background: var(--raise); border: 1px solid var(--line); border-left: 3px solid var(--warn); border-radius: 6px; padding: 8px 12px;
+    box-shadow: 0 8px 24px rgba(0,0,0,.4); max-width: 80vw; white-space: normal; line-height: 1.4; }
+  #banner.bad { border-left-color: var(--bad); }
+  #banner button { flex: none; }
+
+  /* fullscreen: toolbar slides away, peek at the top edge */
+  body.fs #bar { position: fixed; top: 0; left: 0; right: 0; transform: translateY(-100%); }
+  body.fs.peek #bar { transform: none; }
+  body.fs #view { top: 0; }
+  body.fs #banner { top: 12px; }
+
+  /* ---------- side panel ---------- */
+  #panel { position: absolute; top: 33px; right: 0; bottom: 0; width: 380px; z-index: 12; background: var(--bar);
+    border-left: 1px solid var(--line); display: flex; flex-direction: column; box-shadow: -10px 0 30px rgba(0,0,0,.35); }
+  body.fs #panel { top: 0; }
+  #panel header { display: flex; align-items: center; gap: 6px; padding: 8px; border-bottom: 1px solid var(--line); }
+  #panel header .tab { border: 0; background: transparent; padding: 5px 9px; border-radius: 5px; color: var(--dim); cursor: pointer; }
+  #panel header .tab.on { background: var(--raise); color: var(--text); }
+  #panel .body { flex: 1; overflow: auto; padding: 10px; }
+  .tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .tile { background: var(--raise); border: 1px solid var(--line); border-radius: 8px; padding: 8px 9px 6px; position: relative; }
+  .tile .lab { color: var(--dim); display: flex; justify-content: space-between; gap: 6px; }
+  .tile .val { font-size: 16px; font-weight: 600; margin: 4px 0 5px; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .tile .val small { font-size: 11px; color: var(--dim); font-weight: 400; }
+  .tile canvas { display: block; width: 100%; height: 38px; cursor: crosshair; }
+  .tile .keys { display: flex; gap: 10px; color: var(--dim); font-size: 11px; margin-top: 3px; }
+  .key { display: inline-flex; align-items: center; gap: 4px; }
+  .key i { width: 10px; height: 2px; border-radius: 1px; display: inline-block; }
+  .tile.wide { grid-column: span 2; }
+  .meter { margin: 10px 0 2px; }
+  .meter .lab { display: flex; justify-content: space-between; color: var(--dim); margin-bottom: 5px; }
+  .meter .lab b { color: var(--text); font-weight: 500; }
+  .meter .track { height: 8px; border-radius: 4px; background: var(--track); overflow: hidden; }
+  .meter .fill { height: 100%; border-radius: 4px; background: var(--s1); width: 0; transition: width .4s; }
+  .meter .fill.warn { background: var(--warn); } .meter .fill.bad { background: var(--bad); }
+  .sect { margin: 16px 0 6px; color: var(--dim); display: flex; justify-content: space-between; align-items: center; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; color: var(--dim); font-weight: 400; padding: 4px 5px; border-bottom: 1px solid var(--line); }
+  td { padding: 5px; border-bottom: 1px solid #1d2128; }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+  td.name { max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .info { color: var(--dim); display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 10px; }
+  .info b { color: var(--text); font-weight: 500; }
+  #tip { position: fixed; z-index: 40; pointer-events: none; background: #0f1216; border: 1px solid var(--line); border-radius: 5px;
+    padding: 5px 7px; line-height: 1.5; white-space: nowrap; }
+  .files a { color: var(--text); text-decoration: none; }
+  .files a:hover { color: var(--accent); }
+  .files td.n { color: var(--dim); }
+  .prog { height: 3px; background: var(--track); border-radius: 2px; overflow: hidden; margin-top: 4px; }
+  .prog i { display: block; height: 100%; background: var(--s1); width: 0; }
+  .btnrow { display: flex; gap: 6px; }
+
+  /* drop zone, overlay, toasts */
+  #drop { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; background: rgba(5,6,8,.7); pointer-events: none; }
+  #drop div { border: 2px dashed var(--accent); border-radius: 14px; padding: 40px 60px; color: var(--text); background: var(--bar); font-size: 14px; }
+  #overlay { position: fixed; inset: 0; display: none; place-items: center; background: rgba(5,6,8,.82); z-index: 60; }
+  #overlay.show { display: grid; }
+  #card { background: var(--bar); border: 1px solid var(--line); border-radius: 10px; padding: 22px; width: 340px; }
+  #card h1 { font-size: 14px; margin: 0 0 6px; }
+  #card p { color: var(--dim); line-height: 1.5; margin: 0 0 14px; }
+  #card input { width: 100%; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 9px; margin-bottom: 10px; }
+  #card button { width: 100%; background: var(--accent); color: #0b0d10; border: 0; border-radius: 6px; padding: 9px; font-weight: 600; cursor: pointer; }
+  #toasts { position: fixed; right: 12px; bottom: 12px; z-index: 55; display: flex; flex-direction: column; gap: 8px; align-items: flex-end; }
+  .toast { background: var(--raise); border: 1px solid var(--line); border-left: 3px solid var(--s1); border-radius: 6px; padding: 8px 11px;
+    max-width: 360px; line-height: 1.4; box-shadow: 0 8px 24px rgba(0,0,0,.4); display: flex; gap: 10px; align-items: center; white-space: normal; }
+  .toast.warn { border-left-color: var(--warn); } .toast.bad { border-left-color: var(--bad); } .toast.good { border-left-color: var(--good); }
+  .toast button { flex: none; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <div id="brand"><span id="dot"></span>spark-monitor</div>
+  <div class="stats">
+    <span class="chip" id="c-cpu">CPU <b id="s-cpu">–</b><i class="flag">▲</i></span>
+    <span class="chip" id="c-mem">RAM <b id="s-mem">–</b><i class="flag">▲</i></span>
+    <span class="chip" id="c-gpu">GPU <b id="s-gpu">–</b></span>
+    <span class="chip" id="c-temp"><b id="s-temp">–</b><i class="flag">▲</i></span>
+    <span class="chip" id="c-power"><b id="s-power">–</b></span>
+  </div>
+  <div class="spacer"></div>
+  <div class="stats" title="Frames per second · bandwidth · round-trip latency">
+    <span><b id="s-fps">0</b> fps</span><span><b id="s-bw">0</b></span>
+    <span class="chip"><span class="ldot" id="rtt-dot"></span><b id="s-rtt">–</b></span>
+  </div>
+  <select id="mode" class="tb" title="Image mode">
+    <option value="auto">Auto</option>
+    <option value="50">Fast</option>
+    <option value="70">Balanced</option>
+    <option value="85">Sharp</option>
+    <option value="video" title="Hardware H.264 video: best for video and fast motion">Video</option>
+  </select>
+  <span id="ctl" hidden></span>
+  <button class="tb" id="b-audio" title="Play desktop sound"><svg class="i" viewBox="0 0 16 16"><path d="M2 6h3l4-3v10L5 10H2z"/><path id="snd-waves" d="M11.5 5.5a3.5 3.5 0 0 1 0 5M13.5 3.5a6.5 6.5 0 0 1 0 9" opacity=".35"/></svg></button>
+  <button class="tb" id="b-keys" title="Send special keys">Keys ▾</button>
+  <button class="tb" id="b-monitor" title="System monitor"><svg class="i" viewBox="0 0 16 16"><path d="M1.5 9h3l2-5 3 8 2-4h3"/></svg></button>
+  <button class="tb" id="b-files" title="Transfer files (~/Downloads)"><svg class="i" viewBox="0 0 16 16"><path d="M1.5 4.5v8h13v-7h-7l-1.5-1.5h-4.5z"/></svg></button>
+  <button class="tb" id="b-more" title="More">⋯</button>
+  <button class="tb" id="b-scale" title="Fit to window / actual pixels">Fit</button>
+  <button class="tb" id="b-full" title="Fullscreen (also captures shortcuts like Ctrl+W in Chrome/Edge)"><svg class="i" viewBox="0 0 12 12" style="width:12px;height:12px"><path d="M1 4.5V1h3.5M7.5 1H11v3.5M11 7.5V11H7.5M4.5 11H1V7.5"/></svg></button>
+
+  <div class="menu" id="m-keys" hidden>
+    <button class="item" data-keys="125">Activities / Super <kbd>❖</kbd></button>
+    <button class="item" data-keys="56,15">Switch window <kbd>Alt+Tab</kbd></button>
+    <button class="item" data-keys="56,62">Close window <kbd>Alt+F4</kbd></button>
+    <button class="item" data-keys="29,56,20">Open terminal <kbd>Ctrl+Alt+T</kbd></button>
+    <button class="item" data-keys="125,38">Lock screen <kbd>Super+L</kbd></button>
+    <button class="item" data-keys="99">Screenshot <kbd>PrtSc</kbd></button>
+    <button class="item" data-keys="87">Fullscreen app <kbd>F11</kbd></button>
+    <button class="item" data-keys="1">Escape <kbd>Esc</kbd></button>
+    <div class="sep"></div>
+    <button class="item" data-keys="29,56,111">Log out dialog <kbd>Ctrl+Alt+Del</kbd></button>
+  </div>
+  <div class="menu" id="m-more" style="width:320px" hidden>
+    <div class="row">Resolution <select id="res"><option value="native">Native</option><option value="auto">Match window</option></select></div>
+    <div class="note" id="res-note">Changes the real screen too. Restored when everyone disconnects.</div>
+    <label class="row" id="cmd-wrap" hidden title="Send Cmd as Ctrl, so Cmd+C / Cmd+V work like on a Mac">Cmd ⌘ acts as Ctrl <input type="checkbox" id="cmd"></label>
+    <div class="sep"></div>
+    <button class="item" id="i-shot">Save screenshot (PNG)</button>
+    <button class="item" id="i-refresh">Redraw screen</button>
+    <div class="sep"></div>
+    <button class="item" id="i-install">Install as app</button>
+    <button class="item" id="i-mac">Download Mac launcher <kbd>.command</kbd></button>
+    <button class="item" id="i-win">Download Windows launcher <kbd>.bat</kbd></button>
+  </div>
+</div>
+
+<div id="view"><canvas id="screen" tabindex="0" width="1280" height="720"></canvas></div>
+<div id="hint" hidden></div>
+<div id="banner" hidden><span id="banner-msg"></span><button class="tb" id="banner-btn" hidden></button></div>
+
+<aside id="panel" hidden>
+  <header>
+    <button class="tab" data-tab="monitor">Monitor</button>
+    <button class="tab" data-tab="files">Files</button>
+    <div class="spacer"></div>
+    <button class="tb" id="panel-close" title="Close">✕</button>
+  </header>
+  <div class="body" id="tab-monitor">
+    <div class="tiles" id="tiles"></div>
+    <div class="meter"><div class="lab"><span>Memory</span><b id="m-mem">–</b></div><div class="track"><div class="fill" id="f-mem"></div></div></div>
+    <div class="meter"><div class="lab"><span>Disk (/)</span><b id="m-disk">–</b></div><div class="track"><div class="fill" id="f-disk"></div></div></div>
+    <div class="info" id="info"></div>
+    <div class="sect"><span>Top processes (CPU, % of one core)</span></div>
+    <table><thead><tr><th>Process</th><th class="n">PID</th><th class="n">CPU</th><th class="n">Memory</th></tr></thead><tbody id="procs"></tbody></table>
+  </div>
+  <div class="body files" id="tab-files" hidden>
+    <div class="btnrow"><button class="tb" id="f-up">Upload files…</button><button class="tb" id="f-reload">Refresh</button></div>
+    <div class="note" style="color:var(--dim);margin:8px 0;line-height:1.4">Or drop files anywhere on this window. They go to <span id="f-dir">~/Downloads</span> on the Spark.</div>
+    <div id="uploads"></div>
+    <table><thead><tr><th>Name</th><th class="n">Size</th><th class="n">Modified</th></tr></thead><tbody id="files"></tbody></table>
+    <input type="file" id="f-input" multiple hidden>
+  </div>
+</aside>
+
+<div id="tip" hidden></div>
+<div id="drop" hidden><div>Drop to upload to ~/Downloads on the Spark</div></div>
+<div id="toasts"></div>
+<div id="overlay"><div id="card">
+  <h1>Connect to spark-monitor</h1>
+  <p id="card-msg">Paste the access token (from ~/.config/spark-monitor/token on the Spark, or run spark-monitor --print-url).</p>
+  <input id="token" type="password" placeholder="access token" autocomplete="current-password">
+  <button id="go">Connect</button>
+</div></div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const canvas = $("screen"), ctx = canvas.getContext("2d", { alpha: false });
+const view = $("view");
+const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+const hasVideo = "VideoDecoder" in window;
+
+// ---------- settings ----------
+const settings = Object.assign({ fit: true, cmdCtrl: isMac, mode: "auto", res: "native", panel: null, tab: "monitor" },
+  JSON.parse(localStorage.getItem("sm-settings") || "{}"));
+if (settings.mode === "video" && !hasVideo) settings.mode = "auto";
+const save = () => localStorage.setItem("sm-settings", JSON.stringify(settings));
+$("cmd-wrap").hidden = !isMac;
+$("cmd").checked = settings.cmdCtrl;
+$("mode").value = settings.mode;
+if (!hasVideo) {
+  const o = $("mode").querySelector('[value="video"]');
+  o.disabled = true; o.textContent = "Video (unsupported here)"; o.title = "Needs WebCodecs: Chrome, Edge or Safari, opened via localhost";
+}
+
+// ---------- small UI helpers ----------
+function toast(msg, level = "", action = null, ms = 4000) {
+  const el = document.createElement("div");
+  el.className = "toast " + level;
+  const span = document.createElement("span"); span.textContent = msg; el.append(span);
+  if (action) {
+    const b = document.createElement("button"); b.className = "tb"; b.textContent = action.label;
+    b.onclick = () => { action.run(); el.remove(); }; el.append(b);
+  }
+  $("toasts").append(el);
+  setTimeout(() => el.remove(), action ? Math.max(ms, 9000) : ms);
+  return el;
+}
+let bannerTimer = null;
+function banner(msg, level = "", btn = null) {
+  clearInterval(bannerTimer);
+  if (!msg) { $("banner").hidden = true; return; }
+  $("banner").hidden = false;
+  $("banner").className = level;
+  $("banner-msg").textContent = typeof msg === "function" ? msg() : msg;
+  if (typeof msg === "function") bannerTimer = setInterval(() => { $("banner-msg").textContent = msg(); }, 250);
+  $("banner-btn").hidden = !btn;
+  if (btn) { $("banner-btn").textContent = btn.label; $("banner-btn").onclick = btn.run; }
+}
+const fmtBytes = (b) => b == null ? "–" : b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${(b / 1e6).toFixed(1)} MB`
+  : b >= 1e3 ? `${(b / 1e3).toFixed(0)} KB` : `${Math.round(b)} B`;
+const fmtRate = (b) => b == null ? "–" : fmtBytes(b) + "/s";
+const gib = (b) => (b / 2 ** 30).toFixed(1);
+function level(v, warn, bad) { return v == null ? "" : v >= bad ? "bad" : v >= warn ? "warn" : ""; }
+function download(blob, name) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+// ---------- token ----------
+let token = null;
+function tokenFromHash() {
+  const t = new URLSearchParams(location.hash.slice(1)).get("token");
+  if (t) { localStorage.setItem("sm-token", t); history.replaceState(null, "", location.pathname); }
+  return t;
+}
+tokenFromHash();
+token = localStorage.getItem("sm-token");
+// A freshly pasted link with #token= in an open tab: use it.
+addEventListener("hashchange", () => {
+  const t = tokenFromHash();
+  if (t && t !== token) { token = t; $("overlay").classList.remove("show"); if (ws) ws.close(); else connect(); }
+});
+const api = (path, opts = {}) => fetch(path, { ...opts, headers: { ...(opts.headers || {}), "X-Token": token || "" } });
+
+function askToken(msg) {
+  banner(null);
+  if (msg) $("card-msg").textContent = msg;
+  $("overlay").classList.add("show");
+  $("token").value = "";
+  $("token").focus();
+}
+$("go").onclick = () => {
+  const t = $("token").value.trim();
+  if (!t) return;
+  token = t; localStorage.setItem("sm-token", t);
+  $("overlay").classList.remove("show");
+  connect();
+};
+$("token").onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") $("go").click(); };
+
+// ---------- connection ----------
+let serverStopped = false;
+let ws = null, W = 0, H = 0, retry = 0, everOpened = false, control = true, viewers = 1, retryAt = 0, retryTimer = null;
+let drawChain = Promise.resolve();
+let frames = 0, bytes = 0, rtt = null, autoQ = null;
+
+function setDot(state) { $("dot").className = state; }
+function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+
+function scheduleRetry() {
+  clearTimeout(retryTimer);
+  const delay = Math.min(500 * 2 ** retry, 8000);
+  retryAt = performance.now() + delay;
+  retry++;
+  retryTimer = setTimeout(connect, delay);
+}
+
+async function connect() {
+  clearTimeout(retryTimer);
+  if (!token) return askToken();
+  setDot("wait");
+  if (!everOpened) banner("Connecting…");
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(token)}`);
+  ws.binaryType = "arraybuffer";
+  let opened = false, said_bye = false;
+  ws.onopen = () => {
+    opened = everOpened = true; retry = 0; serverStopped = false; setDot("ok"); banner(null);
+    applyMode();
+    if (audio.on) audio.request();
+    canvas.focus();
+  };
+  ws.onmessage = (e) => {
+    if (typeof e.data === "string") {
+      const m = JSON.parse(e.data);
+      if (m.t === "bye") said_bye = true;
+      onText(m);
+    } else onBinary(e.data);
+  };
+  ws.onclose = async () => {
+    setDot("");
+    releaseAll(false);
+    video.reset();
+    audio.stopPlayback();
+    if (!opened) {
+      // Never got in: wrong token, or the server is down?
+      const r = await api("/api/files").catch(() => null);
+      if (r && r.status === 401) return askToken("That token was not accepted. Paste the current one.");
+    }
+    scheduleRetry();
+    serverStopped = serverStopped || said_bye;
+    const why = serverStopped ? "The server stopped." : opened ? "Connection lost." : "Cannot reach the server (is the SSH tunnel open?).";
+    banner(() => `${why} Reconnecting in ${Math.max(0, Math.ceil((retryAt - performance.now()) / 1000))}s (attempt ${retry})…`,
+      opened ? "" : "bad", { label: "Retry now", run: () => { retry = 0; connect(); } });
+  };
+}
+
+function onText(m) {
+  switch (m.t) {
+    case "init":
+      W = m.w; H = m.h;
+      canvas.width = W; canvas.height = H;
+      layout();
+      if ($("banner").className === "bad" && ws && ws.readyState === 1) banner(null);
+      break;
+    case "stats": onStats(m); break;
+    case "hist": hist.length = 0; hist.push(...m.list); drawCharts(); break;
+    case "error": banner(`Screen capture problem: ${m.msg}`, "bad"); break;
+    case "notice": toast(m.msg, m.level === "error" ? "bad" : ""); break;
+    case "q": autoQ = m.auto ? m.v : null; break;
+    case "P": rtt = performance.now() - m.i; break;
+    case "ctl": control = m.control; viewers = m.viewers; updateControl(); break;
+    case "clip": clipboard.fromRemote(m.text); break;
+    case "modes": onModes(m); break;
+    case "audio": audio.onInfo(m); break;
+    case "features": $("res").disabled = false; break;
+    case "video":
+      if (!m.on) {
+        video.reset();
+        settings.mode = "auto"; save(); $("mode").value = "auto";
+        toast(`Video mode is not available: ${m.msg}`, "bad");
+      }
+      break;
+    case "bye": break;
+  }
+}
+
+function onBinary(buf) {
+  bytes += buf.byteLength;
+  const dv = new DataView(buf), type = dv.getUint8(0);
+  if (type === 1) {
+    // [copies][rects]: decode now, draw strictly in order.
+    let off = 1;
+    const nc = dv.getUint16(off, true); off += 2;
+    const copies = [];
+    for (let i = 0; i < nc; i++, off += 12) {
+      const v = [0, 2, 4, 6, 8, 10].map((k) => dv.getUint16(off + k, true));
+      copies.push(v);
+    }
+    const n = dv.getUint16(off, true); off += 2;
+    const jobs = [];
+    for (let i = 0; i < n; i++) {
+      const x = dv.getUint16(off, true), y = dv.getUint16(off + 2, true), len = dv.getUint32(off + 8, true);
+      off += 12;
+      const blob = new Blob([new Uint8Array(buf, off, len)], { type: "image/jpeg" });
+      off += len;
+      jobs.push(createImageBitmap(blob).then((bm) => [x, y, bm]));
+    }
+    const decoded = Promise.all(jobs);
+    drawChain = drawChain.then(async () => {
+      try {
+        for (const [sx, sy, w, h, dx, dy] of copies) ctx.drawImage(canvas, sx, sy, w, h, dx, dy, w, h);
+        for (const [x, y, bm] of await decoded) { ctx.drawImage(bm, x, y); bm.close(); }
+      } catch (err) { console.error(err); send({ t: "r" }); }
+      frames++;
+      send({ t: "ack" });
+    });
+  } else if (type === 2) {
+    const hx = dv.getUint16(1, true), hy = dv.getUint16(3, true);
+    const reader = new FileReader();
+    reader.onload = () => { canvas.style.cursor = `url(${reader.result}) ${hx} ${hy}, default`; };
+    reader.readAsDataURL(new Blob([new Uint8Array(buf, 5)], { type: "image/png" }));
+  } else if (type === 3) {
+    video.configure(new Uint8Array(buf, 1));
+  } else if (type === 4) {
+    video.decode(dv.getUint8(1) === 1, new Uint8Array(buf, 2));
+  } else if (type === 6) {
+    audio.onPacket(new Uint8Array(buf, 1));
+  }
+}
+
+setInterval(() => {
+  $("s-fps").textContent = frames;
+  $("s-bw").textContent = bytes > 1e6 ? `${(bytes / 1e6).toFixed(1)} MB/s` : `${(bytes / 1e3).toFixed(0)} KB/s`;
+  frames = 0; bytes = 0;
+  $("s-rtt").textContent = rtt == null ? "–" : `${Math.round(rtt)} ms`;
+  $("rtt-dot").className = "ldot " + (rtt == null ? "" : rtt < 50 ? "good" : rtt < 150 ? "warn" : "bad");
+  $("mode").title = autoQ != null ? `Image mode (Auto: JPEG quality ${autoQ}, adapted to your network)` : "Image mode";
+}, 1000);
+setInterval(() => send({ t: "p", i: Math.round(performance.now()) }), 2000);
+
+// ---------- video (H.264 via WebCodecs) ----------
+const video = {
+  dec: null, ts: 0,
+  configure(avcc) {
+    this.reset();
+    const codec = "avc1." + [1, 2, 3].map((i) => avcc[i].toString(16).padStart(2, "0")).join("");
+    this.dec = new VideoDecoder({
+      output: (f) => {
+        drawChain = drawChain.then(() => { ctx.drawImage(f, 0, 0); f.close(); frames++; send({ t: "ack" }); });
+      },
+      error: (e) => { console.error("video decoder", e); this.dec = null; send({ t: "kf" }); },
+    });
+    this.dec.configure({ codec, description: avcc.slice(), optimizeForLatency: true });
+    this.ts = 0;
+  },
+  decode(key, data) {
+    if (!this.dec || this.dec.state !== "configured") { send({ t: "ack" }); return; }
+    try {
+      this.dec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: (this.ts++) * 33333, data }));
+    } catch (e) { console.error(e); send({ t: "ack" }); send({ t: "kf" }); }
+  },
+  reset() { if (this.dec && this.dec.state !== "closed") try { this.dec.close(); } catch {} this.dec = null; },
+};
+
+// ---------- audio ----------
+const audio = {
+  on: false, actx: null, dec: null, codec: null, playAt: 0, ts: 0,
+  async toggle() {
+    if (this.on) { this.on = false; send({ t: "audio", on: false }); this.stopPlayback(); }
+    else {
+      this.actx = this.actx || new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+      await this.actx.resume();
+      this.on = true; this.request();
+    }
+    $("b-audio").classList.toggle("on", this.on);
+    $("snd-waves").setAttribute("opacity", this.on ? "1" : ".35");
+  },
+  async request() {
+    let opus = false;
+    if ("AudioDecoder" in window) {
+      opus = await AudioDecoder.isConfigSupported({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 })
+        .then((r) => r.supported).catch(() => false);
+    }
+    send({ t: "audio", on: true, opus });
+  },
+  onInfo(m) {
+    if (m.error) { toast(`No sound: ${m.error}`, "bad"); this.on && this.toggle(); return; }
+    this.codec = m.codec; this.playAt = 0; this.ts = 0;
+    if (this.dec) try { this.dec.close(); } catch {}
+    this.dec = null;
+    if (m.codec === "opus") {
+      this.dec = new AudioDecoder({
+        output: (d) => {
+          const ch = [];
+          for (let i = 0; i < d.numberOfChannels; i++) {
+            const a = new Float32Array(d.numberOfFrames);
+            d.copyTo(a, { planeIndex: i, format: "f32-planar" });
+            ch.push(a);
+          }
+          d.close();
+          this.play(ch);
+        },
+        error: (e) => console.error("audio decoder", e),
+      });
+      this.dec.configure({ codec: "opus", sampleRate: m.rate, numberOfChannels: m.ch });
+    }
+  },
+  onPacket(data) {
+    if (!this.on || !this.actx) return;
+    if (this.codec === "opus" && this.dec && this.dec.state === "configured") {
+      this.dec.decode(new EncodedAudioChunk({ type: "key", timestamp: this.ts, data: data.slice() }));
+      this.ts += 20000;
+    } else if (this.codec === "pcm") {
+      const s = new Int16Array(data.slice().buffer), n = s.length / 2;
+      const l = new Float32Array(n), r = new Float32Array(n);
+      for (let i = 0; i < n; i++) { l[i] = s[2 * i] / 32768; r[i] = s[2 * i + 1] / 32768; }
+      this.play([l, r]);
+    }
+  },
+  play(ch) {
+    const a = this.actx, n = ch[0].length;
+    const buf = a.createBuffer(ch.length, n, 48000);
+    ch.forEach((c, i) => buf.copyToChannel(c, i));
+    const src = a.createBufferSource(); src.buffer = buf; src.connect(a.destination);
+    const now = a.currentTime;
+    // Small jitter buffer; jump back if we drift too far behind or ahead.
+    if (this.playAt < now + 0.01 || this.playAt > now + 0.35) this.playAt = now + 0.06;
+    src.start(this.playAt);
+    this.playAt += n / 48000;
+  },
+  stopPlayback() { this.playAt = 0; if (this.dec) try { this.dec.close(); } catch {} this.dec = null; },
+};
+$("b-audio").onclick = () => audio.toggle();
+
+// ---------- image mode ----------
+function applyMode() {
+  const m = settings.mode;
+  if (m === "video") { send({ t: "video", on: true }); }
+  else { video.reset(); send({ t: "video", on: false }); send({ t: "q", v: m === "auto" ? 0 : +m }); }
+}
+$("mode").onchange = (e) => { settings.mode = e.target.value; save(); applyMode(); canvas.focus(); };
+
+// ---------- control (one controller, others view) ----------
+function updateControl() {
+  const el = $("ctl");
+  el.hidden = control && viewers < 2;
+  el.innerHTML = "";
+  if (!control) {
+    const tag = document.createElement("span"); tag.className = "tag"; tag.textContent = "View only"; el.append(tag);
+    const b = document.createElement("button"); b.className = "tb"; b.textContent = "Take control";
+    b.onclick = () => { send({ t: "take" }); canvas.focus(); }; el.append(b);
+  } else if (viewers > 1) {
+    el.textContent = `${viewers} viewers`;
+  }
+  updateHint();
+}
+function updateHint() {
+  const hint = $("hint");
+  const menuOpen = !$("m-keys").hidden || !$("m-more").hidden;
+  if (!ws || ws.readyState !== 1 || !W || menuOpen || $("overlay").classList.contains("show")) { hint.hidden = true; return; }
+  if (!control) {
+    hint.hidden = false; hint.innerHTML = "View only. <b>Click here to take control</b>";
+    hint.onclick = () => { send({ t: "take" }); canvas.focus(); };
+  } else if (document.activeElement !== canvas) {
+    hint.hidden = false; hint.innerHTML = "<b>Click the screen</b> to type into it";
+    hint.onclick = () => canvas.focus();
+  } else hint.hidden = true;
+}
+canvas.addEventListener("focus", updateHint);
+canvas.addEventListener("blur", () => setTimeout(updateHint, 0));
+document.addEventListener("focusin", updateHint);
+
+// ---------- layout ----------
+function layout() {
+  if (!W) return;
+  const s = settings.fit ? Math.min(view.clientWidth / W, view.clientHeight / H) : 1 / devicePixelRatio;
+  canvas.style.width = `${Math.floor(W * s)}px`;
+  canvas.style.height = `${Math.floor(H * s)}px`;
+  view.classList.toggle("native", !settings.fit);
+  $("b-scale").textContent = settings.fit ? "Fit" : "1:1";
+}
+let resTimer = null;
+addEventListener("resize", () => {
+  layout();
+  if (settings.res === "auto") { clearTimeout(resTimer); resTimer = setTimeout(sendRes, 1000); }
+});
+$("b-scale").onclick = () => { settings.fit = !settings.fit; save(); layout(); canvas.focus(); };
+$("cmd").onchange = (e) => { settings.cmdCtrl = e.target.checked; save(); };
+$("b-full").onclick = async () => {
+  if (document.fullscreenElement) return document.exitFullscreen();
+  await document.documentElement.requestFullscreen();
+  // Chrome/Edge: capture system shortcuts (Ctrl+W, Alt+Tab, ...) while fullscreen.
+  if (navigator.keyboard && navigator.keyboard.lock) navigator.keyboard.lock().catch(() => {});
+  canvas.focus();
+};
+document.addEventListener("fullscreenchange", () => {
+  const fs = !!document.fullscreenElement;
+  $("b-full").classList.toggle("on", fs);
+  document.body.classList.toggle("fs", fs);
+  document.body.classList.remove("peek");
+  setTimeout(layout, 50);
+});
+// Fullscreen: the toolbar appears when the mouse reaches the top edge.
+document.addEventListener("mousemove", (e) => {
+  if (!document.body.classList.contains("fs")) return;
+  const overBar = $("bar").contains(e.target) || !$("m-keys").hidden || !$("m-more").hidden;
+  document.body.classList.toggle("peek", e.clientY < 4 || (document.body.classList.contains("peek") && (overBar || e.clientY < 40)));
+});
+
+// ---------- resolution ----------
+function onModes(m) {
+  const sel = $("res");
+  sel.innerHTML = "";
+  const add = (v, label) => { const o = document.createElement("option"); o.value = v; o.textContent = label; sel.append(o); };
+  add("native", `Native (${m.original || m.current})`);
+  add("auto", "Match window");
+  for (const mode of m.list) add(mode, mode.replace("x", " × ") + (mode === m.current ? "  •" : ""));
+  sel.value = [...sel.options].some((o) => o.value === settings.res) ? settings.res : "native";
+  $("res-note").textContent = `${m.output} is ${m.current.replace("x", " × ")}. Changes the real screen too; restored when everyone disconnects.`;
+  if (!modesApplied && control) { modesApplied = true; if (settings.res !== "native") sendRes(); }
+}
+let modesApplied = false;
+function sendRes() {
+  const r = settings.res;
+  if (r === "auto") {
+    const dpr = devicePixelRatio || 1;
+    send({ t: "res", m: "auto", w: view.clientWidth * dpr, h: view.clientHeight * dpr });
+  } else send({ t: "res", m: r });
+}
+$("res").onchange = (e) => { settings.res = e.target.value; save(); sendRes(); };
+
+// ---------- menus & panel ----------
+function closeMenus() { $("m-keys").hidden = true; $("m-more").hidden = true; $("b-keys").classList.remove("on"); $("b-more").classList.remove("on"); updateHint(); }
+function toggleMenu(id, btn) {
+  const open = $(id).hidden;
+  closeMenus();
+  $(id).hidden = !open; btn.classList.toggle("on", open);
+  if (id === "m-keys") $(id).style.right = `${$("bar").getBoundingClientRect().right - btn.getBoundingClientRect().right}px`;
+  updateHint();
+}
+$("b-keys").onclick = (e) => { e.stopPropagation(); toggleMenu("m-keys", $("b-keys")); };
+$("b-more").onclick = (e) => { e.stopPropagation(); toggleMenu("m-more", $("b-more")); };
+document.addEventListener("pointerdown", (e) => { if (!e.target.closest(".menu") && !e.target.closest("#b-keys,#b-more")) closeMenus(); });
+document.querySelectorAll("#m-keys .item").forEach((b) => b.onclick = () => {
+  const codes = b.dataset.keys.split(",").map(Number);
+  codes.forEach((c) => send({ t: "k", c, d: true }));
+  [...codes].reverse().forEach((c) => send({ t: "k", c, d: false }));
+  closeMenus(); canvas.focus();
+});
+
+function openPanel(tab) {
+  if (!$("panel").hidden && settings.tab === tab) { $("panel").hidden = true; settings.panel = null; }
+  else { $("panel").hidden = false; settings.tab = tab; settings.panel = tab; }
+  save(); showTab();
+}
+function showTab() {
+  document.querySelectorAll("#panel .tab").forEach((t) => t.classList.toggle("on", t.dataset.tab === settings.tab));
+  $("tab-monitor").hidden = settings.tab !== "monitor";
+  $("tab-files").hidden = settings.tab !== "files";
+  $("b-monitor").classList.toggle("on", !$("panel").hidden && settings.tab === "monitor");
+  $("b-files").classList.toggle("on", !$("panel").hidden && settings.tab === "files");
+  if (!$("panel").hidden && settings.tab === "files") files.load();
+  if (!$("panel").hidden && settings.tab === "monitor") drawCharts();
+}
+document.querySelectorAll("#panel .tab").forEach((t) => t.onclick = () => { settings.tab = t.dataset.tab; save(); showTab(); });
+$("b-monitor").onclick = () => openPanel("monitor");
+$("b-files").onclick = () => openPanel("files");
+$("panel-close").onclick = () => { $("panel").hidden = true; settings.panel = null; save(); showTab(); canvas.focus(); };
+if (settings.panel) { $("panel").hidden = false; settings.tab = settings.panel; }
+showTab();
+
+// More menu actions
+$("i-refresh").onclick = () => { send({ t: "r" }); closeMenus(); canvas.focus(); };
+$("i-shot").onclick = async () => {
+  closeMenus();
+  const r = await api("/api/screenshot").catch(() => null);
+  if (!r || !r.ok) return toast("Screenshot failed", "bad");
+  const d = new Date(), p = (n) => String(n).padStart(2, "0");
+  download(await r.blob(), `spark-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.png`);
+};
+async function getLauncher(os, name) {
+  closeMenus();
+  const r = await api(`/api/launcher/${os}`).catch(() => null);
+  if (!r || !r.ok) return toast("Download failed", "bad");
+  download(await r.blob(), name);
+  toast(os === "mac"
+    ? "Saved. Once, in Terminal: chmod +x ~/Downloads/spark-monitor.command. Then double-click it (first time: right-click › Open)."
+    : "Saved. Double-click spark-monitor.bat to open the tunnel and this page.", "good", null, 12000);
+}
+$("i-mac").onclick = () => getLauncher("mac", "spark-monitor.command");
+$("i-win").onclick = () => getLauncher("windows", "spark-monitor.bat");
+let installPrompt = null;
+addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); installPrompt = e; });
+$("i-install").onclick = async () => {
+  closeMenus();
+  if (installPrompt) { installPrompt.prompt(); installPrompt = null; return; }
+  if (matchMedia("(display-mode: standalone)").matches) return toast("Already running as an app.");
+  toast(isMac && /Safari/.test(navigator.userAgent) && !/Chrome/.test(navigator.userAgent)
+    ? "In Safari: File › Add to Dock." : "Use the install icon in the address bar, or the browser menu › Install / Apps.", "", null, 8000);
+};
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+
+// ---------- system monitor ----------
+const hist = [];
+const TILES = [
+  { id: "cpu", label: "CPU", unit: "%", max: 100, series: [["cpu", "CPU"]], fmt: (v) => `${Math.round(v)}%` },
+  { id: "gpu", label: "GPU", unit: "%", max: 100, series: [["gpu", "GPU"]], fmt: (v) => `${Math.round(v)}%` },
+  { id: "mem", label: "Memory", max: null, series: [["memUsed", "Used"]], fmt: (v) => `${gib(v)} GB` },
+  { id: "gtemp", label: "GPU temperature", series: [["gpuTemp", "GPU"]], fmt: (v) => `${Math.round(v)}°C` },
+  { id: "power", label: "GPU power", series: [["gpuPower", "Power"]], fmt: (v) => `${v.toFixed(1)} W` },
+  { id: "ctemp", label: "CPU temperature", series: [["cpuTemp", "CPU"]], fmt: (v) => `${Math.round(v)}°C` },
+  { id: "net", label: "Network", wide: true, series: [["netRx", "Down"], ["netTx", "Up"]], fmt: fmtRate },
+  { id: "disk", label: "Disk activity", wide: true, series: [["diskRead", "Read"], ["diskWrite", "Write"]], fmt: fmtRate },
+];
+const SERIES_COLORS = ["--s1", "--s2"].map((v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim());
+for (const t of TILES) {
+  const el = document.createElement("div");
+  el.className = "tile" + (t.wide ? " wide" : "");
+  el.innerHTML = `<div class="lab"><span>${t.label}</span></div><div class="val" id="v-${t.id}">–</div><canvas id="g-${t.id}"></canvas>` +
+    (t.series.length > 1 ? `<div class="keys">${t.series.map((s, i) => `<span class="key"><i style="background:${SERIES_COLORS[i]}"></i>${s[1]}</span>`).join("")}</div>` : "");
+  $("tiles").append(el);
+  const cv = el.querySelector("canvas");
+  cv.addEventListener("pointermove", (e) => hover(t, cv, e));
+  cv.addEventListener("pointerleave", () => { $("tip").hidden = true; t.hover = null; drawChart(t); });
+}
+
+function tileValue(t, m) {
+  if (t.series.length > 1) return t.series.map((s, i) => `<small>${s[1]}</small> ${t.fmt(m[s[0]])}`).join("&nbsp; ");
+  const v = m[t.series[0][0]];
+  return v == null ? "–" : t.fmt(v);
+}
+
+function drawChart(t) {
+  const cv = $(`g-${t.id}`);
+  if (!cv || $("panel").hidden || settings.tab !== "monitor") return;
+  const dpr = devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+  if (!w) return;
+  if (cv.width !== Math.round(w * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+  const g = cv.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  const N = 150, pts = hist.slice(-N);
+  let max = t.max;
+  if (max == null) {
+    max = 0;
+    for (const p of pts) for (const [k] of t.series) if (p[k] != null) max = Math.max(max, p[k]);
+    if (t.id === "mem" && pts.length) max = pts[pts.length - 1].memTotal || max;
+    max = max * 1.1 || 1;
+  }
+  // baseline hairline
+  g.strokeStyle = "#474747"; g.lineWidth = 1;
+  g.beginPath(); g.moveTo(0, h - 0.5); g.lineTo(w, h - 0.5); g.stroke();
+  const x = (i) => w - (pts.length - 1 - i) * (w / (N - 1));
+  const y = (v) => h - 2 - (Math.min(v, max) / max) * (h - 4);
+  t.series.forEach(([k], si) => {
+    g.strokeStyle = SERIES_COLORS[si]; g.lineWidth = 2; g.lineJoin = "round";
+    g.beginPath();
+    let started = false;
+    pts.forEach((p, i) => {
+      if (p[k] == null) { started = false; return; }
+      started ? g.lineTo(x(i), y(p[k])) : g.moveTo(x(i), y(p[k]));
+      started = true;
+    });
+    g.stroke();
+  });
+  if (t.hover != null && pts[t.hover]) {
+    const hx = x(t.hover);
+    g.strokeStyle = "#9c9c9c"; g.lineWidth = 1;
+    g.beginPath(); g.moveTo(hx + 0.5, 0); g.lineTo(hx + 0.5, h); g.stroke();
+    t.series.forEach(([k], si) => {
+      const v = pts[t.hover][k]; if (v == null) return;
+      g.fillStyle = SERIES_COLORS[si]; g.strokeStyle = "#1b1f26"; g.lineWidth = 2;
+      g.beginPath(); g.arc(hx, y(v), 4, 0, 7); g.fill(); g.stroke();
+    });
+  }
+}
+function drawCharts() { TILES.forEach(drawChart); }
+
+function hover(t, cv, e) {
+  const pts = hist.slice(-150);
+  if (!pts.length) return;
+  const r = cv.getBoundingClientRect(), N = 150;
+  const fromRight = Math.round((r.right - e.clientX) / (r.width / (N - 1)));
+  const i = Math.max(0, Math.min(pts.length - 1, pts.length - 1 - fromRight));
+  t.hover = i; drawChart(t);
+  const p = pts[i], tip = $("tip");
+  const when = p.time ? new Date(p.time).toLocaleTimeString() : "";
+  tip.innerHTML = `<div style="color:var(--dim)">${when}</div>` + t.series.map(([k, name], si) =>
+    `<div><span class="key"><i style="background:${SERIES_COLORS[si]}"></i>${name}</span> <b>${p[k] == null ? "–" : t.fmt(p[k])}</b></div>`).join("");
+  tip.hidden = false;
+  tip.style.left = `${Math.min(e.clientX + 12, innerWidth - tip.offsetWidth - 8)}px`;
+  tip.style.top = `${e.clientY + 14}px`;
+}
+
+const alerts = {};
+function tempAlert(key, v, limit, msg) {
+  if (v == null) return;
+  if (v >= limit && !alerts[key]) { alerts[key] = true; toast(msg(v), "bad", null, 10000); }
+  else if (v < limit - 5) alerts[key] = false;
+}
+
+function onStats(m) {
+  const memPct = m.memUsed != null ? 100 * m.memUsed / m.memTotal : null;
+  const set = (id, txt, lvl, tip) => {
+    $(`s-${id}`).textContent = txt;
+    const c = $(`c-${id}`); c.className = "chip " + (lvl || ""); c.title = tip + (lvl ? ` (${lvl === "bad" ? "critical" : "high"})` : "");
+  };
+  set("cpu", m.cpu == null ? "–" : `${m.cpu}%`, level(m.cpu, 75, 90),
+    `CPU ${m.cpu ?? "–"}% across ${m.ncpu} cores · load ${m.load ?? "–"}` + (m.cpuTemp != null ? ` · ${m.cpuTemp}°C` : ""));
+  set("mem", memPct == null ? "–" : `${gib(m.memUsed)}/${gib(m.memTotal)} GB`, level(memPct, 80, 92),
+    memPct == null ? "Memory" : `Memory: ${gib(m.memUsed)} GB used of ${gib(m.memTotal)} GB (${memPct.toFixed(0)}%)`);
+  set("gpu", m.gpu == null ? "–" : `${m.gpu}%`, "", `GPU utilization` + (m.gpuClock != null ? ` · ${m.gpuClock} MHz` : ""));
+  set("temp", m.gpuTemp == null ? "–" : `${m.gpuTemp}°C`, level(m.gpuTemp, 75, 85), "GPU temperature");
+  set("power", m.gpuPower == null ? "–" : `${m.gpuPower.toFixed(1)} W`, "", "GPU power draw");
+  tempAlert("gpuTemp", m.gpuTemp, 85, (v) => `GPU temperature is high: ${v}°C`);
+  tempAlert("cpuTemp", m.cpuTemp, 90, (v) => `CPU temperature is high: ${v}°C`);
+
+  const slim = { ...m }; delete slim.procs; delete slim.t;
+  hist.push(slim);
+  if (hist.length > 300) hist.splice(0, hist.length - 300);
+
+  for (const t of TILES) $(`v-${t.id}`).innerHTML = tileValue(t, m);
+  const meter = (id, used, total, txt) => {
+    const pct = used != null && total ? 100 * used / total : null;
+    $(`m-${id}`).textContent = pct == null ? "–" : txt(pct);
+    const f = $(`f-${id}`); f.style.width = `${pct ?? 0}%`; f.className = "fill " + level(pct, 80, 92);
+  };
+  meter("mem", m.memUsed, m.memTotal, (p) => `${gib(m.memUsed)} of ${gib(m.memTotal)} GB · ${p.toFixed(0)}%`);
+  meter("disk", m.fsUsed, m.fsTotal, (p) => `${fmtBytes(m.fsUsed)} of ${fmtBytes(m.fsTotal)} · ${p.toFixed(0)}%`);
+  const up = m.uptime ? `${Math.floor(m.uptime / 86400)}d ${Math.floor(m.uptime % 86400 / 3600)}h ${Math.floor(m.uptime % 3600 / 60)}m` : "–";
+  $("info").innerHTML = `<span>Load <b>${m.load ?? "–"}</b></span><span>Cores <b>${m.ncpu}</b></span><span>Up <b>${up}</b></span>` +
+    (m.gpuClock != null ? `<span>GPU clock <b>${m.gpuClock} MHz</b></span>` : "");
+  const tb = $("procs"); tb.innerHTML = "";
+  for (const p of m.procs || []) {
+    const tr = document.createElement("tr");
+    for (const [v, cls] of [[p.name, "name"], [p.pid, "n"], [`${p.cpu.toFixed(1)}%`, "n"], [fmtBytes(p.rss), "n"]]) {
+      const td = document.createElement("td"); td.className = cls; td.textContent = v; tr.append(td);
+    }
+    tb.append(tr);
+  }
+  drawCharts();
+}
+
+// ---------- files ----------
+const files = {
+  async load() {
+    const r = await api("/api/files").catch(() => null);
+    if (!r || !r.ok) return;
+    const j = await r.json();
+    $("f-dir").textContent = j.dir;
+    const tb = $("files"); tb.innerHTML = "";
+    if (!j.files.length) tb.innerHTML = `<tr><td colspan="3" style="color:var(--dim)">The folder is empty.</td></tr>`;
+    for (const f of j.files) {
+      const tr = document.createElement("tr");
+      const a = document.createElement("a");
+      a.textContent = f.name; a.title = `Download ${f.name}`;
+      a.href = `/api/files/download?name=${encodeURIComponent(f.name)}&token=${encodeURIComponent(token)}`;
+      const td = document.createElement("td"); td.className = "name"; td.append(a);
+      const size = document.createElement("td"); size.className = "n"; size.textContent = fmtBytes(f.size);
+      const when = document.createElement("td"); when.className = "n"; when.textContent = ago(f.mtime);
+      tr.append(td, size, when); tb.append(tr);
+    }
+  },
+  upload(list) {
+    for (const file of list) {
+      const row = document.createElement("div");
+      row.innerHTML = `<div style="display:flex;justify-content:space-between;gap:8px"><span class="name"></span><span class="pct" style="color:var(--dim)">0%</span></div><div class="prog"><i></i></div>`;
+      row.style.margin = "8px 0";
+      row.querySelector(".name").textContent = file.name;
+      $("uploads").append(row);
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `/api/files/upload?name=${encodeURIComponent(file.name)}`);
+      xhr.setRequestHeader("X-Token", token);
+      xhr.upload.onprogress = (e) => {
+        if (!e.lengthComputable) return;
+        const p = 100 * e.loaded / e.total;
+        row.querySelector("i").style.width = `${p}%`; row.querySelector(".pct").textContent = `${p.toFixed(0)}%`;
+      };
+      xhr.onload = () => {
+        row.remove();
+        if (xhr.status === 200) { const j = JSON.parse(xhr.responseText); toast(`Uploaded ${j.saved} to ${j.dir}`, "good"); files.load(); }
+        else toast(`Upload of ${file.name} failed: ${xhr.responseText || xhr.status}`, "bad");
+      };
+      xhr.onerror = () => { row.remove(); toast(`Upload of ${file.name} failed`, "bad"); };
+      xhr.send(file);
+    }
+  },
+};
+function ago(s) {
+  const d = Date.now() / 1000 - s;
+  return d < 60 ? "just now" : d < 3600 ? `${Math.floor(d / 60)}m ago` : d < 86400 ? `${Math.floor(d / 3600)}h ago` : new Date(s * 1000).toLocaleDateString();
+}
+$("f-up").onclick = () => $("f-input").click();
+$("f-input").onchange = (e) => { files.upload(e.target.files); e.target.value = ""; };
+$("f-reload").onclick = () => files.load();
+let dragDepth = 0;
+const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+addEventListener("dragenter", (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth++; $("drop").hidden = false; });
+addEventListener("dragleave", (e) => { if (!hasFiles(e)) return; if (--dragDepth <= 0) { dragDepth = 0; $("drop").hidden = true; } });
+addEventListener("dragover", (e) => { if (hasFiles(e)) e.preventDefault(); });
+addEventListener("drop", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault(); dragDepth = 0; $("drop").hidden = true;
+  $("panel").hidden = false; settings.tab = "files"; settings.panel = "files"; save(); showTab();
+  files.upload(e.dataTransfer.files);
+});
+
+// ---------- clipboard ----------
+const clipboard = {
+  lastSent: null,
+  pendingCopy: null,
+  fromRemote(text) {
+    this.lastSent = text; // already on both sides
+    if (this.pendingCopy) { this.pendingCopy.resolve(text); this.pendingCopy = null; return; }
+    if (!document.hasFocus() || !navigator.clipboard) return this.offer(text);
+    navigator.clipboard.writeText(text).catch(() => this.offer(text));
+  },
+  offer(text) {
+    toast("Text was copied on the Spark.", "", { label: "Copy here", run: () => navigator.clipboard.writeText(text).catch(() => {}) });
+  },
+  // Inside the copy keystroke (a user gesture): reserve the clipboard now and
+  // fill it when the Spark sends the copied text. Needed by Safari.
+  armCopy() {
+    if (!window.ClipboardItem || !navigator.clipboard || !navigator.clipboard.write) return;
+    let resolve, reject;
+    const p = new Promise((res, rej) => { resolve = res; reject = rej; });
+    const item = new ClipboardItem({ "text/plain": p.then((t) => new Blob([t], { type: "text/plain" })) });
+    navigator.clipboard.write([item]).catch(() => {});
+    if (this.pendingCopy) this.pendingCopy.reject(new Error("superseded"));
+    this.pendingCopy = { resolve, reject };
+    const mine = this.pendingCopy;
+    setTimeout(() => { if (this.pendingCopy === mine) { mine.reject(new Error("timeout")); this.pendingCopy = null; } }, 1500);
+  },
+};
+
+// ---------- mouse ----------
+let pendingMove = null;
+function toRemote(e) {
+  const r = canvas.getBoundingClientRect();
+  return {
+    x: Math.round((e.clientX - r.left) * W / r.width),
+    y: Math.round((e.clientY - r.top) * H / r.height),
+  };
+}
+canvas.addEventListener("pointermove", (e) => {
+  if (!W || !control) return;
+  const first = !pendingMove;
+  pendingMove = toRemote(e);
+  if (first) requestAnimationFrame(() => { send({ t: "m", ...pendingMove }); pendingMove = null; });
+});
+const btnMap = { 0: 1, 1: 2, 2: 3, 3: 8, 4: 9 }; // browser -> X button
+const heldButtons = new Set();
+canvas.addEventListener("pointerdown", (e) => {
+  canvas.focus();
+  if (!control) return;
+  canvas.setPointerCapture(e.pointerId);
+  const b = btnMap[e.button]; if (!b) return;
+  send({ t: "m", ...toRemote(e) });
+  heldButtons.add(b); send({ t: "b", b, d: true });
+  e.preventDefault();
+});
+canvas.addEventListener("pointerup", (e) => {
+  const b = btnMap[e.button]; if (!b || !heldButtons.has(b)) return;
+  send({ t: "m", ...toRemote(e) });
+  heldButtons.delete(b); send({ t: "b", b, d: false });
+  e.preventDefault();
+});
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+let wheelX = 0, wheelY = 0;
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  if (!control) return;
+  const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1;
+  wheelX += e.deltaX * unit; wheelY += e.deltaY * unit;
+  const STEP = 50; // pixels of scrolling per wheel click
+  const ny = Math.trunc(wheelY / STEP), nx = Math.trunc(wheelX / STEP);
+  if (ny) { send({ t: "w", b: ny > 0 ? 5 : 4, n: Math.min(Math.abs(ny), 20) }); wheelY -= ny * STEP; }
+  if (nx) { send({ t: "w", b: nx > 0 ? 7 : 6, n: Math.min(Math.abs(nx), 20) }); wheelX -= nx * STEP; }
+}, { passive: false });
+
+// ---------- keyboard ----------
+// KeyboardEvent.code -> Linux evdev code (layout independent; the remote layout applies).
+const KEYS = {
+  Escape: 1, Digit1: 2, Digit2: 3, Digit3: 4, Digit4: 5, Digit5: 6, Digit6: 7, Digit7: 8, Digit8: 9,
+  Digit9: 10, Digit0: 11, Minus: 12, Equal: 13, Backspace: 14, Tab: 15, KeyQ: 16, KeyW: 17, KeyE: 18,
+  KeyR: 19, KeyT: 20, KeyY: 21, KeyU: 22, KeyI: 23, KeyO: 24, KeyP: 25, BracketLeft: 26,
+  BracketRight: 27, Enter: 28, ControlLeft: 29, KeyA: 30, KeyS: 31, KeyD: 32, KeyF: 33, KeyG: 34,
+  KeyH: 35, KeyJ: 36, KeyK: 37, KeyL: 38, Semicolon: 39, Quote: 40, Backquote: 41, ShiftLeft: 42,
+  Backslash: 43, KeyZ: 44, KeyX: 45, KeyC: 46, KeyV: 47, KeyB: 48, KeyN: 49, KeyM: 50, Comma: 51,
+  Period: 52, Slash: 53, ShiftRight: 54, NumpadMultiply: 55, AltLeft: 56, Space: 57, CapsLock: 58,
+  F1: 59, F2: 60, F3: 61, F4: 62, F5: 63, F6: 64, F7: 65, F8: 66, F9: 67, F10: 68, NumLock: 69,
+  ScrollLock: 70, Numpad7: 71, Numpad8: 72, Numpad9: 73, NumpadSubtract: 74, Numpad4: 75,
+  Numpad5: 76, Numpad6: 77, NumpadAdd: 78, Numpad1: 79, Numpad2: 80, Numpad3: 81, Numpad0: 82,
+  NumpadDecimal: 83, IntlBackslash: 86, F11: 87, F12: 88, IntlRo: 89, NumpadEnter: 96,
+  ControlRight: 97, NumpadDivide: 98, PrintScreen: 99, AltRight: 100, Home: 102, ArrowUp: 103,
+  PageUp: 104, ArrowLeft: 105, ArrowRight: 106, End: 107, ArrowDown: 108, PageDown: 109,
+  Insert: 110, Delete: 111, AudioVolumeMute: 113, AudioVolumeDown: 114, AudioVolumeUp: 115,
+  NumpadEqual: 117, Pause: 119, NumpadComma: 121, IntlYen: 124, MetaLeft: 125, MetaRight: 126,
+  ContextMenu: 127, F13: 183, F14: 184, F15: 185, F16: 186, F17: 187, F18: 188, F19: 189, F20: 190,
+};
+const MODIFIERS = new Set([29, 42, 54, 56, 97, 100, 125, 126]);
+const heldKeys = new Set();
+
+function evdev(code) {
+  let c = KEYS[code];
+  if (settings.cmdCtrl && isMac) {
+    if (code === "MetaLeft") c = 29;   // Cmd -> Ctrl
+    if (code === "MetaRight") c = 97;
+  }
+  return c;
+}
+function inRemote(e) {
+  return !$("overlay").classList.contains("show") && !e.target.closest("select, input, .menu, #panel");
+}
+// "Copy/paste modifier": Ctrl, or Cmd when it is mapped to Ctrl on a Mac.
+const clipMod = (e) => e.ctrlKey || (isMac && settings.cmdCtrl && e.metaKey);
+
+// Key events go through a queue so a paste can wait for the clipboard to reach the Spark first.
+let keyQueue = Promise.resolve();
+const queueKey = (fn) => { keyQueue = keyQueue.then(fn, fn); };
+let pasteWaiter = null;
+
+document.addEventListener("keydown", (e) => {
+  if (!inRemote(e) || !control) return;
+  const c = evdev(e.code);
+  if (!c) return;
+  if (e.repeat) { e.preventDefault(); return; } // the remote X server does its own key repeat
+  if (c === 47 && clipMod(e) && !e.shiftKey && !e.altKey) {
+    // Paste: let the browser fire its paste event (no permission prompt), send
+    // the text, then the keys.
+    let done;
+    const got = new Promise((res) => { done = res; });
+    pasteWaiter = done;
+    setTimeout(() => done(null), 400);
+    const mac = isMac && e.metaKey;
+    queueKey(async () => {
+      const text = await got;
+      pasteWaiter = null;
+      if (text != null && text !== clipboard.lastSent) { clipboard.lastSent = text; send({ t: "clip", text }); }
+      send({ t: "k", c, d: true });
+      if (mac) send({ t: "k", c, d: false }); // no keyup comes while Cmd is held
+      else heldKeys.add(c);
+    });
+    return; // no preventDefault: that would cancel the paste event
+  }
+  e.preventDefault();
+  if ((c === 46 || c === 45) && clipMod(e)) clipboard.armCopy(); // Ctrl/Cmd + C or X
+  const mac = isMac && e.metaKey && !MODIFIERS.has(c);
+  queueKey(() => {
+    send({ t: "k", c, d: true });
+    // macOS browsers never send keyup for keys pressed while Cmd is held,
+    // so release those immediately instead of leaving them stuck.
+    if (mac) send({ t: "k", c, d: false });
+    else heldKeys.add(c);
+  });
+});
+document.addEventListener("keyup", (e) => {
+  if (!inRemote(e) || !control) return;
+  const c = evdev(e.code);
+  if (!c) return;
+  e.preventDefault();
+  queueKey(() => { heldKeys.delete(c); send({ t: "k", c, d: false }); });
+});
+document.addEventListener("paste", (e) => {
+  if (!pasteWaiter) return;
+  e.preventDefault();
+  pasteWaiter(e.clipboardData ? e.clipboardData.getData("text/plain") : null);
+});
+
+function releaseAll(notify = true) {
+  heldKeys.clear(); heldButtons.clear();
+  if (notify) send({ t: "ra" });
+}
+addEventListener("blur", () => releaseAll());
+document.addEventListener("visibilitychange", () => { if (document.hidden) releaseAll(); });
+
+connect();
+</script>
+</body>
+</html>

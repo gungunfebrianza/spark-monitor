@@ -1,0 +1,14 @@
+[Unit]
+Description=spark-monitor remote desktop
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/spark-monitor
+Restart=on-failure
+RestartSec=3
+# On stop it releases held keys and restores the screen resolution first.
+TimeoutStopSec=10
+
+[Install]
+WantedBy=graphical-session.target
