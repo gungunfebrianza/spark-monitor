@@ -1,88 +1,163 @@
+<div align="center">
+
+<img src="docs/icon.svg" width="96" alt="spark-monitor icon">
+
 # spark-monitor
 
-A tiny remote desktop and system monitor for a headless Linux (X11) machine,
-used from a browser on macOS or Windows. There is nothing to install on the
-client side.
+**A tiny remote desktop and system monitor for a headless Linux box, in your browser.**
 
-- **Server:** one Rust binary (~2 MB). One shared capture serves every viewer.
-  It copies only the areas XDamage reports out of the X server (MIT-SHM),
-  diffs 64×64 tiles, and JPEG-encodes the changes. Scrolling is detected and
-  sent as "move these pixels" instead of new images. Areas that stop changing
-  are re-sent once at high quality (4:4:4), so text ends up crisp. Mouse and
-  keyboard are injected with XTEST.
-- **Client:** a single web page embedded in the binary, installable as an app.
-- **Cost:** nothing while nobody is connected (the capture thread sleeps and
-  frees its buffers). While you watch, the cost follows what changes on
-  screen: a blinking cursor is a few KB/s. Each viewer has at most two frames
-  in flight, so a slow link gets fewer frames instead of growing lag.
+One ~2.7 MB Rust binary on the server. Nothing to install on your Mac or PC.
 
-## Features
+![Rust](https://img.shields.io/badge/Rust-2024-dea584?logo=rust&logoColor=white)
+![Linux X11](https://img.shields.io/badge/server-Linux%20%C2%B7%20X11-76b900?logo=linux&logoColor=white)
+![Clients](https://img.shields.io/badge/client-Chrome%20%C2%B7%20Edge%20%C2%B7%20Safari-338ced)
+![NVENC](https://img.shields.io/badge/video-NVENC%20H.264-76b900?logo=nvidia&logoColor=white)
 
-| | |
+<img src="docs/preview.gif" width="900" alt="Animated tour: the remote desktop with a training log scrolling, the monitor panel with live graphs, the files panel, the special-keys menu and the More menu">
+
+<sub>Demo desktop and sample data, captured through spark-monitor itself.</sub>
+
+</div>
+
+---
+
+Built for an NVIDIA DGX Spark with no monitor attached, but it works on any
+Linux machine running an X11 desktop. Open a browser tab and you get the screen,
+mouse, keyboard, sound, clipboard, file transfer and live GPU / CPU graphs,
+all over a single SSH tunnel.
+
+## Highlights
+
+|  |  |
 |---|---|
-| **Image modes** | **Auto** adapts JPEG quality to your network (from the time each frame takes to be drawn). **Fast / Balanced / Sharp** fix it. **Video** streams H.264 from the GPU's NVENC encoder (x264 fallback), decoded by the browser (WebCodecs): best for video and fast motion. |
-| **Sound** | Desktop audio as Opus (or raw PCM in browsers without an Opus decoder). Click the speaker. |
-| **Clipboard** | Two-way. Copy on the Spark, paste on your Mac/PC, and the other way round with Ctrl+V / ⌘V. |
-| **Files** | Drop files on the window to upload them to `~/Downloads`. The Files panel lists that folder for download. |
-| **Monitor** | CPU, GPU, memory, temperatures, power, network and disk activity with 5-minute graphs, disk usage, top processes. Values turn amber/red when high; GPU ≥ 85 °C raises an alert. |
-| **Resolution** | More menu › Resolution: pick a mode, or **Match window** for pixel-sharp text. This changes the real screen too; the original is restored when everyone has disconnected (after 10 s) and when the server stops. |
-| **Several viewers** | The newest connection gets mouse and keyboard; others watch and can **Take control**. |
-| **Keys menu** | Super, Alt+Tab, Alt+F4, Ctrl+Alt+T, Super+L, PrtSc, F11, Esc, Ctrl+Alt+Del, for shortcuts your own computer would catch. |
-| **Screenshot** | More › Save screenshot: a lossless PNG straight from the server. |
-| **Status** | Connection banner with retry, fps, bandwidth and round-trip latency in the toolbar, a hint when the keyboard is not captured. |
-| **Fullscreen** | The toolbar hides and comes back at the top edge. In Chrome/Edge, shortcuts like Ctrl+W and Alt+Tab go to the Spark. |
+| ⚡ **Only sends what changed** | XDamage tells it which areas changed. It grabs only those over shared memory, diffs 64×64 tiles and JPEG-encodes just the changes. Scrolling is detected and sent as "move these pixels". |
+| 🔍 **Sharp text** | Areas that stop changing are re-sent once at high quality with full colour (4:4:4). |
+| 🎬 **GPU video mode** | H.264 from NVENC (x264 fallback), decoded in the browser with WebCodecs. Use it for video and fast motion. |
+| 📶 **Adapts to the network** | Auto quality follows the measured round trip. At most two frames are in flight, so a slow link drops frames instead of building up lag. |
+| 🔊 **Sound** | Desktop audio as Opus, played with a ~60 ms jitter buffer. |
+| 📋 **Clipboard** | Two-way, including large copies (X11 INCR). |
+| 📁 **Files** | Drop files on the window to upload them. Download from `~/Downloads`. |
+| 📈 **Monitor** | CPU, GPU, memory, temperatures, power, network and disk graphs, plus top processes and overheating alerts. |
+| 🖥️ **Resolution** | Switch modes or match your window. The original mode comes back when everyone leaves. |
+| 👥 **Several viewers** | The newest viewer gets control. Others can watch and take control with one click. |
+| 📲 **Installable** | Works as a PWA, and the server generates Mac and Windows launchers. |
+| 💤 **Free when idle** | With nobody connected, it uses 0% CPU and frees its frame buffers. |
 
-## Install on the Spark
+## Screenshots
+
+<p align="center">
+  <img src="docs/monitor.jpg" width="900" alt="Remote desktop with the monitor panel open: CPU, GPU, memory, temperature, power, network and disk graphs, plus a process table">
+</p>
+
+<p align="center">
+  <img src="docs/panels.jpg" width="900" alt="The monitor panel, the files panel, the special-keys menu and the More menu side by side">
+  <br><sub>Monitor panel · Files panel · Special-keys menu · More menu</sub>
+</p>
+
+<details>
+<summary>Plain desktop view</summary>
+<p align="center"><img src="docs/desktop.jpg" width="900" alt="Remote desktop view with the toolbar showing CPU, RAM, GPU, temperature, power, fps, bandwidth and latency"></p>
+</details>
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph Spark["Linux box (X11)"]
+        X[X server] -- XDamage + MIT-SHM --> C[capture thread]
+        C -- changed tiles --> J[JPEG encoder]
+        C -- scroll --> S[copy rects]
+        C -- video mode --> V[ffmpeg NVENC]
+        P[PipeWire] --> A[ffmpeg Opus]
+        K[clipboard thread] <--> X
+        I[XTEST input] --> X
+        J & S & V & A --> W[axum WebSocket :7070]
+    end
+    W == SSH tunnel ==> B["Browser<br/>canvas · WebCodecs · Web Audio"]
+    B -- mouse / keys / acks --> W
+    W --> I
+```
+
+The browser acknowledges each frame after drawing it. That gives the server
+its round-trip measurement, which drives auto quality and flow control.
+
+### Measured on a DGX Spark (1920×1080)
+
+| Scenario | Result |
+|---|---|
+| Scrolling terminal output, live screen | **14 KB** sent, vs 1.9 MB with plain tile diffing |
+| Scroll benchmark, 30 frames | **19× less data** and **39% less CPU** than JPEG-only |
+| Blinking cursor | a few KB/s |
+| Nobody connected | 0% CPU, ~23 MB RAM |
+| Video mode | 6–10 ms to encode each frame on NVENC |
+| Sound | about 90 ms from the Spark to your speakers |
+
+## Install on the Linux box
 
 ```sh
+git clone https://github.com/gungunfebrianza/spark-monitor.git
+cd spark-monitor
 ./install.sh        # builds, installs to ~/.local/bin, enables a systemd user service
 ```
 
-It prints the URL with the access token. The token lives in
-`~/.config/spark-monitor/token`; `spark-monitor --print-url` shows the URL again.
-Video mode and sound need `ffmpeg`, resolution switching needs `xrandr`.
+`install.sh` prints the URL with your access token. The token is stored in
+`~/.config/spark-monitor/token`, and `spark-monitor --print-url` shows the URL again.
+
+- **Requirements:** Rust, plus a logged-in X11 desktop session (for example GNOME on Xorg).
+- **Optional:** `ffmpeg` for video mode and sound, and `xrandr` for changing the resolution.
 
 ## Connect from your Mac or Windows PC
 
-By default the server only listens on localhost. You reach it through SSH,
-which encrypts the stream and requires your login.
-
-**Mac** (Terminal) or **Windows** (PowerShell; OpenSSH is built in):
+The server only listens on localhost. You reach it through SSH, which encrypts
+the stream and requires your login.
 
 ```sh
-ssh -N -L 7070:localhost:7070 <user>@<hostname>.local
+ssh -N -L 7070:localhost:7070 <user>@<hostname>.local    # Mac Terminal or Windows PowerShell
 ```
 
-Leave that running, then open the printed URL (http://localhost:7070/#token=…)
+Leave that running, then open the printed `http://localhost:7070/#token=…`
 in Chrome, Edge or Safari. The browser remembers the token.
 
-**One-click:** once connected, More › *Download Mac launcher* / *Download
-Windows launcher* gives you a script that opens the tunnel and the page.
-On the Mac run `chmod +x ~/Downloads/spark-monitor.command` once, then
-double-click it (the first time: right-click › Open).
-
-**As an app:** More › *Install as app* (Chrome/Edge), or File › Add to Dock in Safari.
+> **One-click:** More › *Download Mac launcher* / *Windows launcher* gives you
+> a script that opens the tunnel and the page. On a Mac, run
+> `chmod +x ~/Downloads/spark-monitor.command` once, then double-click it.
+> The first time, use right-click › Open.
+>
+> **As an app:** More › *Install as app* (Chrome/Edge), or File › Add to Dock (Safari).
 
 If `<hostname>.local` doesn't resolve on Windows, use the machine's LAN IP
 address or its Tailscale IP.
 
-### Without the SSH tunnel
+<details>
+<summary>Without the SSH tunnel</summary>
 
-- **Tailscale (encrypted, works anywhere):**
+- **Tailscale (encrypted, works anywhere):** run
   `spark-monitor --listen <tailscale-ip>:7070`, then open
-  `http://<tailscale-ip>:7070` from any device on your tailnet.
-  Note that video mode, sound and the clipboard need a "secure" page, which
-  browsers only grant to `localhost` and `https`; over a plain address they
-  fall back (JPEG, no sound, clipboard via a Copy button).
-- **Plain LAN:** `--listen 0.0.0.0:7070`, plus a firewall rule
-  (e.g. `sudo ufw allow from 192.168.1.0/24 to any port 7070 proto tcp`, using your subnet).
-  Traffic, including the token, is then unencrypted on your LAN.
+  `http://<tailscale-ip>:7070` from any device on your tailnet. Browsers only
+  allow video mode, sound and the clipboard on `localhost` and `https` pages.
+  Over a plain address the page falls back to JPEG, no sound, and a Copy
+  button for the clipboard.
+- **Plain LAN:** run `--listen 0.0.0.0:7070` and add a firewall rule for your
+  subnet, for example `sudo ufw allow from 192.168.1.0/24 to any port 7070 proto tcp`.
+  Traffic, including the token, then crosses your LAN unencrypted.
 
-## Keyboard
+</details>
 
-Keys are sent by physical position, and the Linux keyboard layout decides
-which character you get. On a Mac, **Cmd acts as Ctrl** (More menu) so Cmd+C,
-Cmd+V, Cmd+T behave as you expect.
+## Using it
+
+| Control | What it does |
+|---|---|
+| **Auto / Fast / Balanced / Sharp / Video** | Picks the image mode. Auto adapts to your network; Video uses H.264. |
+| 🔈 | Turns desktop sound on or off. |
+| **Keys ▾** | Sends shortcuts your own computer would catch: Super, Alt+Tab, Alt+F4, Ctrl+Alt+T, Super+L, PrtSc, F11, Esc, Ctrl+Alt+Del. |
+| 📈 / 📁 | Opens the Monitor or Files panel. |
+| **⋯** | Resolution, lossless PNG screenshot, redraw, install as app, launchers. |
+| **Fit / 1:1** | Scales the screen to the window, or shows actual pixels. |
+| ⛶ **Fullscreen** | Hides the toolbar until you touch the top edge. Chrome and Edge also send shortcuts like Ctrl+W to the Linux box. |
+
+Keys are sent by physical position, and the Linux keyboard layout decides which
+character you get. On a Mac, **Cmd acts as Ctrl** (a More-menu option), so
+⌘C, ⌘V and ⌘T do what you expect.
 
 ## Options
 
@@ -96,28 +171,25 @@ Cmd+V, Cmd+T behave as you expect.
 --print-url        Print the URL with the token and exit
 ```
 
-`SPARK_MONITOR_DEBUG=1` prints per-second damage, grab, frame, bandwidth and
-encode-time counters.
+Set `SPARK_MONITOR_DEBUG=1` for per-second damage, grab, frame, bandwidth and
+encode-time counters. Logs: `journalctl --user -u spark-monitor -f`.
 
 ## Safety
 
-- Every request needs the token (compared in constant time). Wrong tokens are
-  answered slowly, about two guesses a second at most.
-- The token is printed only to a terminal, never to the system journal.
-- WebSocket messages from the browser are capped at 2 MB.
-- On disconnect, on a change of controller and on shutdown (SIGTERM or
-  Ctrl+C), every key and mouse button still held is released.
-- If capture fails or crashes, viewers see the error and capture restarts by
-  itself every 2 s.
-- Uploads are written to a hidden temporary file and only appear once
-  complete; they never overwrite an existing file. Downloads are limited to the
-  Downloads folder.
+- **Access:** every request needs the token, compared in constant time. Wrong
+  tokens are answered slowly, so there are at most about two guesses a second.
+- **Logs:** the token is printed only to a terminal, never to the system journal.
+- **Limits:** WebSocket messages from the browser are capped at 2 MB.
+- **No stuck keys:** held keys and mouse buttons are released on disconnect,
+  on a change of controller, and on shutdown.
+- **Recovery:** if capture fails or crashes, viewers see the error and capture
+  restarts by itself.
+- **Files:** uploads appear only once complete and never overwrite an existing
+  file. Downloads are limited to the Downloads folder.
 
 ## Notes
 
-- Requires a logged-in X11 desktop session (GNOME on Xorg). It finds the display
-  on its own when started from SSH or systemd.
-- If no monitor is plugged in, the NVIDIA driver may not keep a usable screen.
+- **No monitor attached:** the NVIDIA driver may not keep a usable screen.
   A cheap HDMI dummy plug makes that reliable.
-- `cargo test` runs unit tests; `cargo test --release -- --ignored --nocapture`
-  runs a scroll-detection benchmark.
+- **Tests:** `cargo test` runs the unit tests, and
+  `cargo test --release -- --ignored --nocapture` runs the scroll benchmark.
