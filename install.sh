@@ -7,8 +7,14 @@ cd "$(dirname "$0")"
 cargo build --release
 install -Dm755 target/release/spark-monitor "$HOME/.local/bin/spark-monitor"
 install -Dm644 spark-monitor.service "$HOME/.config/systemd/user/spark-monitor.service"
+install -Dm644 spark-monitor-boot.service "$HOME/.config/systemd/user/spark-monitor-boot.service"
 systemctl --user daemon-reload
 systemctl --user enable spark-monitor.service
+# The "back online" phone alert runs at boot, before anyone logs in, so it needs lingering.
+systemctl --user enable spark-monitor-boot.service
+if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" != yes ]; then
+  echo "Note: for the back-online alert after a reboot, run once: loginctl enable-linger $USER"
+fi
 systemctl --user restart spark-monitor.service
 
 for tool in ffmpeg xrandr; do

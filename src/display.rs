@@ -1,11 +1,12 @@
 //! Screen resolution switching with xrandr, so the remote desktop can match the
-//! viewer's window. The original mode is remembered and restored when the last
-//! viewer leaves and when the server stops.
+//! viewer's window, and phone mode (rotation and GNOME scale). What the desktop looked like
+//! is remembered and restored when the last viewer leaves, when the server stops, and after a
+//! crash (it is saved to ~/.config/spark-monitor/restore.json).
 
-use std::{process::Command, sync::Mutex};
+use std::{path::PathBuf, process::Command, sync::Mutex};
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Modes {
@@ -16,12 +17,6 @@ pub struct Modes {
     pub list: Vec<String>,
     /// Mode to go back to, if we changed it.
     pub original: Option<String>,
-}
-
-#[derive(Default)]
-pub struct Display {
-    /// (output, mode) before our first change.
-    original: Mutex<Option<(String, String)>>,
 }
 
 fn xrandr(args: &[&str]) -> Result<String> {
@@ -89,11 +84,120 @@ pub fn best_fit(modes: &[String], w: f64, h: f64) -> Option<String> {
     fits.or_else(|| scored.max_by(|a, b| a.1.total_cmp(&b.1))).map(|(m, _, _)| m.clone())
 }
 
+/// Phone-friendly desktop: rotation plus GNOME interface scale.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Phone {
+    Off,
+    /// Upright 1080×1920 desktop at 2× scale (540×960 to apps).
+    Portrait,
+    /// Landscape at 2× scale (960×540 to apps).
+    Landscape,
+    /// Landscape, normal scale, 1.35× text.
+    Tablet,
+}
+
+impl Phone {
+    fn rotation(self) -> &'static str {
+        if self == Phone::Portrait { "left" } else { "normal" }
+    }
+    /// (GNOME scaling-factor, text-scaling-factor)
+    fn scale(self) -> (u32, f64) {
+        match self {
+            Phone::Portrait | Phone::Landscape => (2, 1.0),
+            Phone::Tablet => (1, 1.35),
+            Phone::Off => (0, 1.0),
+        }
+    }
+}
+
+/// What the desktop looked like before our first change. Saved to disk too, so a crash
+/// or a kill -9 is undone the next time the server starts.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+struct Saved {
+    output: Option<String>,
+    mode: Option<String>,
+    rotation: Option<String>,
+    scaling: Option<u32>,
+    text_scaling: Option<f64>,
+}
+
+impl Saved {
+    fn is_empty(&self) -> bool {
+        *self == Saved::default()
+    }
+}
+
+#[derive(Default)]
+pub struct Display {
+    saved: Mutex<Saved>,
+    phone: Mutex<Option<Phone>>,
+}
+
+fn saved_path() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("HOME")?).join(".config/spark-monitor/restore.json"))
+}
+
+fn persist(s: &Saved) {
+    let Some(p) = saved_path() else { return };
+    if s.is_empty() {
+        let _ = std::fs::remove_file(&p);
+    } else if let Ok(json) = serde_json::to_vec(s) {
+        let tmp = p.with_extension("tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}
+
+fn gsettings(args: &[&str]) -> Result<String> {
+    let out = Command::new("gsettings").args(args).output().context("cannot run gsettings")?;
+    if !out.status.success() {
+        bail!("gsettings failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+const IFACE: &str = "org.gnome.desktop.interface";
+
+fn get_scaling() -> Result<(u32, f64)> {
+    // "uint32 2" and "1.0"
+    let s = gsettings(&["get", IFACE, "scaling-factor"])?;
+    let f = s.rsplit(' ').next().and_then(|v| v.parse().ok()).context("bad scaling-factor")?;
+    let t = gsettings(&["get", IFACE, "text-scaling-factor"])?.parse().context("bad text-scaling-factor")?;
+    Ok((f, t))
+}
+
+fn set_scaling(f: u32, t: f64) -> Result<()> {
+    gsettings(&["set", IFACE, "scaling-factor", &f.to_string()])?;
+    gsettings(&["set", IFACE, "text-scaling-factor", &format!("{t}")])?;
+    Ok(())
+}
+
+/// The rotation of the output in `xrandr --query`: "HDMI-0 connected primary 1080x1920+0+0 left (normal ...".
+fn rotation_of(text: &str, output: &str) -> String {
+    text.lines()
+        .find(|l| l.starts_with(output) && l.contains(" connected"))
+        .and_then(|l| l.split('(').next())
+        .and_then(|l| l.split_whitespace().last())
+        .filter(|w| ["left", "right", "inverted"].contains(w))
+        .unwrap_or("normal")
+        .to_string()
+}
+
 impl Display {
+    fn saved(&self) -> std::sync::MutexGuard<'_, Saved> {
+        self.saved.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn modes(&self) -> Result<Modes> {
         let mut m = parse(&xrandr(&["--query"])?).context("no connected display output")?;
-        m.original = self.original.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|o| o.1.clone());
+        m.original = self.saved().mode.clone();
         Ok(m)
+    }
+
+    pub fn phone(&self) -> Phone {
+        self.phone.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(Phone::Off)
     }
 
     /// Switch the main output to `mode` ("WxH"). Returns true if it changed.
@@ -106,22 +210,98 @@ impl Display {
             return Ok(false);
         }
         {
-            let mut orig = self.original.lock().unwrap_or_else(|e| e.into_inner());
-            if orig.is_none() {
-                *orig = Some((m.output.clone(), m.current.clone()));
+            let mut saved = self.saved();
+            if saved.mode.is_none() {
+                saved.output = Some(m.output.clone());
+                saved.mode = Some(m.current.clone());
+                persist(&saved);
             }
         }
         xrandr(&["--output", &m.output, "--mode", mode])?;
         Ok(true)
     }
 
-    /// Go back to the resolution from before our first change.
+    /// Apply a phone layout (or Off: put rotation and scale back). Returns true if anything changed.
+    pub fn set_phone(&self, p: Phone) -> Result<bool> {
+        if p == Phone::Off {
+            let changed = self.restore_phone()?;
+            *self.phone.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return Ok(changed);
+        }
+        let q = xrandr(&["--query"])?;
+        let m = parse(&q).context("no connected display output")?;
+        let rot = rotation_of(&q, &m.output);
+        let (f, t) = get_scaling()?;
+        {
+            let mut saved = self.saved();
+            saved.output.get_or_insert_with(|| m.output.clone());
+            saved.rotation.get_or_insert_with(|| rot.clone());
+            saved.scaling.get_or_insert(f);
+            saved.text_scaling.get_or_insert(t);
+            persist(&saved);
+        }
+        let (nf, nt) = p.scale();
+        let mut changed = false;
+        if rot != p.rotation() {
+            xrandr(&["--output", &m.output, "--rotate", p.rotation()])?;
+            changed = true;
+        }
+        if (f, t) != (nf, nt) {
+            set_scaling(nf, nt)?;
+            changed = true;
+        }
+        *self.phone.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+        Ok(changed)
+    }
+
+    fn restore_phone(&self) -> Result<bool> {
+        let (output, rotation, scaling, text) = {
+            let mut s = self.saved();
+            let r = (s.output.clone(), s.rotation.take(), s.scaling.take(), s.text_scaling.take());
+            if s.mode.is_none() {
+                s.output = None;
+            }
+            persist(&s);
+            r
+        };
+        let mut changed = false;
+        if let (Some(o), Some(r)) = (&output, &rotation) {
+            xrandr(&["--output", o, "--rotate", r])?;
+            changed = true;
+        }
+        if let (Some(f), Some(t)) = (scaling, text) {
+            set_scaling(f, t)?;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Put back everything changed since the first change: resolution, rotation, scale.
     pub fn restore(&self) -> Result<bool> {
-        let Some((output, mode)) = self.original.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        let phone = self.restore_phone()?;
+        *self.phone.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut s = self.saved();
+        let mode = match (s.output.take(), s.mode.take()) {
+            (Some(output), Some(mode)) => {
+                xrandr(&["--output", &output, "--mode", &mode])?;
+                true
+            }
+            _ => false,
+        };
+        persist(&s);
+        Ok(phone || mode)
+    }
+
+    /// After a crash: undo what the previous run left changed (see `Saved`).
+    pub fn recover(&self) -> Result<bool> {
+        let Some(p) = saved_path() else { return Ok(false) };
+        let Ok(text) = std::fs::read(&p) else { return Ok(false) };
+        let Ok(saved) = serde_json::from_slice::<Saved>(&text) else {
+            let _ = std::fs::remove_file(&p);
             return Ok(false);
         };
-        xrandr(&["--output", &output, "--mode", &mode])?;
-        Ok(true)
+        *self.saved() = saved;
+        self.restore()
     }
 }
 
@@ -145,6 +325,13 @@ USB-C-0 disconnected (normal left inverted right x axis y axis)
         assert_eq!(m.current, "1920x1080");
         assert_eq!(m.preferred.as_deref(), Some("1920x1080"));
         assert_eq!(m.list, ["1920x1080", "1680x1050", "1280x720", "1024x768"]);
+    }
+
+    #[test]
+    fn reads_rotation() {
+        assert_eq!(rotation_of(SAMPLE, "HDMI-0"), "normal");
+        let rotated = SAMPLE.replace("1920x1080+0+0 (normal", "1080x1920+0+0 left (normal");
+        assert_eq!(rotation_of(&rotated, "HDMI-0"), "left");
     }
 
     #[test]

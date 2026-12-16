@@ -66,6 +66,8 @@ const PAR_TILES: usize = 64;
 /// After motion stops in video mode, re-send the frame this many times so the encoder sharpens it.
 const VIDEO_REPEATS: u8 = 3;
 const VIDEO_REPEAT_GAP: Duration = Duration::from_millis(150);
+/// Data saver: at most this many frames a second, at half resolution.
+const SAVER_GAP: Duration = Duration::from_millis(1000 / 12);
 
 const MSG_FRAME: u8 = 1;
 const MSG_CURSOR: u8 = 2;
@@ -98,6 +100,10 @@ pub enum Cmd {
     KeyFrame(u64),
     /// The resolution may have just changed.
     CheckGeometry,
+    /// Stop sending (app in the background, or another tab shown); resuming sends everything.
+    Pause(u64, bool),
+    /// Data saver: half resolution, at most 12 frames a second.
+    Saver(u64, bool),
 }
 
 /// Handle to the capture thread.
@@ -214,6 +220,30 @@ fn handle_cmd(cmd: Cmd, clients: &mut Vec<Client>, cfg: &Config) -> bool {
                 c.force = true;
             }
         }
+        Cmd::Pause(id, on) => {
+            if let Some(i) = find(clients, id) {
+                let c = &mut clients[i];
+                if c.paused != on {
+                    c.paused = on;
+                    // Paused: drop the encoder and buffers. Resumed: start over with a full frame.
+                    c.reset();
+                }
+            }
+        }
+        Cmd::Saver(id, on) => {
+            if let Some(i) = find(clients, id) {
+                let c = &mut clients[i];
+                if c.saver != on {
+                    c.saver = on;
+                    c.video = None;
+                    c.in_flight = 0;
+                    c.sent_at.clear();
+                    // Everything the client has is at the other resolution now.
+                    c.lossy.iter_mut().for_each(|t| *t = None);
+                    c.force = true;
+                }
+            }
+        }
     }
     false
 }
@@ -275,6 +305,9 @@ struct Client {
     need_init: bool,
     need_cursor: bool,
     dead: bool,
+    paused: bool,
+    saver: bool,
+    last_frame: Option<Instant>,
 }
 
 impl Client {
@@ -300,6 +333,9 @@ impl Client {
             need_init: true,
             need_cursor: true,
             dead: false,
+            paused: false,
+            saver: false,
+            last_frame: None,
         };
         c.send_quality();
         c
@@ -354,7 +390,19 @@ impl Client {
 
     fn ready(&self) -> bool {
         let max = if self.video_wanted { MAX_IN_FLIGHT_VIDEO } else { MAX_IN_FLIGHT };
-        self.in_flight < max && !self.dead
+        self.in_flight < max && !self.dead && !self.paused
+    }
+
+    /// Data saver: when the next frame may go out (None = now).
+    fn next_allowed(&self) -> Option<Instant> {
+        if !self.saver {
+            return None;
+        }
+        self.last_frame.map(|t| t + SAVER_GAP)
+    }
+
+    fn can_send(&self, now: Instant) -> bool {
+        self.ready() && self.next_allowed().is_none_or(|t| now >= t)
     }
 
     fn q(&self) -> u8 {
@@ -692,7 +740,7 @@ fn run(cfg: &Config, rx: &Receiver<Cmd>, waker: &sys::Waker, clients: &mut Vec<C
         }
         clients.retain(|c| !c.dead);
 
-        if clients.is_empty() {
+        if clients.iter().all(|c| c.paused) {
             if grabber.geom.is_some() {
                 grabber.idle()?;
                 // Hand the freed frame buffers back to the OS, not just to malloc.
@@ -727,7 +775,7 @@ fn run(cfg: &Config, rx: &Receiver<Cmd>, waker: &sys::Waker, clients: &mut Vec<C
                 c.need_cursor = true;
             }
         }
-        for c in clients.iter_mut() {
+        for c in clients.iter_mut().filter(|c| !c.paused) {
             c.ensure_geom(g);
             if c.need_init && c.send(text(serde_json::json!({ "t": "init", "w": g.w, "h": g.h }))) {
                 c.need_init = false;
@@ -741,7 +789,7 @@ fn run(cfg: &Config, rx: &Receiver<Cmd>, waker: &sys::Waker, clients: &mut Vec<C
         }
 
         // Grab once for everyone, when someone can take a frame.
-        let any_ready = clients.iter().any(|c| c.ready());
+        let any_ready = clients.iter().any(|c| c.can_send(now));
         let full_due = cfg.poll || now >= next_safety;
         if any_ready && now >= next_grab && (ev.damaged || full_due) {
             let mask = if full_due {
@@ -760,8 +808,9 @@ fn run(cfg: &Config, rx: &Receiver<Cmd>, waker: &sys::Waker, clients: &mut Vec<C
             }
         }
 
-        for c in clients.iter_mut().filter(|c| c.ready()) {
+        for c in clients.iter_mut().filter(|c| c.can_send(now)) {
             let started = Instant::now();
+            let before = dbg.frames;
             if c.video_wanted {
                 video_update(c, &grabber.frame, g, cfg, now, &mut dbg);
             } else if let Some(msg) = jpeg_update(c, &grabber.frame, g, cfg, now) {
@@ -772,6 +821,9 @@ fn run(cfg: &Config, rx: &Receiver<Cmd>, waker: &sys::Waker, clients: &mut Vec<C
                     dbg.frames += 1;
                     dbg.bytes += len;
                 }
+            }
+            if dbg.frames != before {
+                c.last_frame = Some(now);
             }
             dbg.encode += started.elapsed();
         }
@@ -793,14 +845,14 @@ fn run(cfg: &Config, rx: &Receiver<Cmd>, waker: &sys::Waker, clients: &mut Vec<C
 
         // When to wake up without being poked.
         let mut deadline = last_geometry + GEOMETRY_CHECK;
-        if clients.iter().any(|c| c.ready()) {
-            let grab_at = if ev.damaged { next_grab } else { next_safety.max(next_grab) };
-            deadline = deadline.min(grab_at);
-        }
         for c in clients.iter().filter(|c| c.ready()) {
+            // A data-saver client that just got a frame waits for its next slot.
+            let slot = c.next_allowed().unwrap_or(now);
+            let grab_at = if ev.damaged || c.pending.iter().any(|&p| p) { next_grab } else { next_safety.max(next_grab) };
+            deadline = deadline.min(grab_at.max(slot));
             let t = if c.video_wanted { c.video_repeat.map(|(t, _)| t) } else { c.next_refine };
             if let Some(t) = t {
-                deadline = deadline.min(t);
+                deadline = deadline.min(t.max(slot));
             }
         }
         conn.flush()?;
@@ -843,7 +895,7 @@ fn video_update(c: &mut Client, frame: &[u8], g: Geom, cfg: &Config, now: Instan
         return;
     }
     if c.video.is_none() {
-        match video::Encoder::start(g.w, g.h, cfg.fps, c.out.clone()) {
+        match video::Encoder::start(g.w, g.h, cfg.fps, c.saver, c.out.clone()) {
             Ok(e) => c.video = Some(e),
             Err(e) => {
                 video_failed(c, &format!("{e:#}"));
@@ -923,9 +975,9 @@ fn jpeg_update(c: &mut Client, frame: &[u8], g: Geom, cfg: &Config, now: Instant
         return None;
     }
 
-    let (q, hq) = (c.q(), cfg.hq_quality);
+    let (q, hq, half) = (c.q(), cfg.hq_quality, c.saver);
     let band = |(ty, ((band, tiles), changed)): (usize, ((&mut [u8], &mut [Option<Instant>]), &[bool]))| {
-        encode_band(frame, g, ty, band, tiles, changed, now, q, hq)
+        encode_band(frame, g, ty, band, tiles, changed, now, q, hq, half)
     };
     let rects: Vec<Rect> = if n_changed > PAR_TILES / 4 || due_refine {
         c.shown
@@ -964,6 +1016,7 @@ fn encode_band(
     now: Instant,
     q: u8,
     hq: u8,
+    half: bool,
 ) -> Vec<Rect> {
     let stride = g.stride();
     let y0 = ty * TILE;
@@ -1000,7 +1053,7 @@ fn encode_band(
         let px = start * TILE;
         let pw = (tx * TILE).min(g.w) - px;
         let quality = if a == 1 { q } else { hq };
-        if let Some(jpeg) = encode_jpeg(band, stride, px, pw, th, quality, a == 2) {
+        if let Some(jpeg) = encode_jpeg(band, stride, px, pw, th, quality, a == 2, half) {
             rects.push(Rect { x: px as u16, y: y0 as u16, w: pw as u16, h: th as u16, jpeg });
         }
     }
@@ -1028,13 +1081,33 @@ thread_local! {
     static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-fn encode_jpeg(band: &[u8], stride: usize, x: usize, w: usize, h: usize, quality: u8, sharp: bool) -> Option<Vec<u8>> {
+/// JPEG of the `w`x`h` area at column `x` of `band`. `half`: at half width and height
+/// (2×2 averages); the rectangle keeps its full size in the message and the browser scales it.
+#[allow(clippy::too_many_arguments)]
+fn encode_jpeg(band: &[u8], stride: usize, x: usize, w: usize, h: usize, quality: u8, sharp: bool, half: bool) -> Option<Vec<u8>> {
     SCRATCH.with(|s| {
         let mut px = s.borrow_mut();
         px.clear();
-        for r in 0..h {
-            px.extend_from_slice(&band[r * stride + x * 4..][..w * 4]);
-        }
+        let (w, h) = if half {
+            let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
+            for r in 0..hh {
+                let (r0, r1) = (2 * r, (2 * r + 1).min(h - 1));
+                for c in 0..hw {
+                    let (c0, c1) = (2 * c, (2 * c + 1).min(w - 1));
+                    let at = |rr: usize, cc: usize| r_px(band, stride, x, rr, cc);
+                    let (a, b, d, e) = (at(r0, c0), at(r0, c1), at(r1, c0), at(r1, c1));
+                    for k in 0..4 {
+                        px.push(((a[k] as u16 + b[k] as u16 + d[k] as u16 + e[k] as u16 + 2) / 4) as u8);
+                    }
+                }
+            }
+            (hw, hh)
+        } else {
+            for r in 0..h {
+                px.extend_from_slice(&band[r * stride + x * 4..][..w * 4]);
+            }
+            (w, h)
+        };
         let mut out = Vec::with_capacity(w * h / 3);
         let mut enc = Encoder::new(&mut out, quality);
         enc.set_sampling_factor(if sharp { SamplingFactor::F_1_1 } else { SamplingFactor::F_2_2 });
@@ -1047,6 +1120,11 @@ fn encode_jpeg(band: &[u8], stride: usize, x: usize, w: usize, h: usize, quality
             }
         }
     })
+}
+
+fn r_px(band: &[u8], stride: usize, x: usize, r: usize, c: usize) -> [u8; 4] {
+    let o = r * stride + (x + c) * 4;
+    [band[o], band[o + 1], band[o + 2], band[o + 3]]
 }
 
 /// Frame message: [1] [u16 copies] {sx sy w h dx dy}* [u16 rects] {x y w h u32-len jpeg}*

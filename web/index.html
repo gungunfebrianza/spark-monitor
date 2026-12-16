@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="theme-color" content="#14171c">
 <title>spark-monitor</title>
 <link rel="manifest" href="/manifest.webmanifest">
@@ -16,6 +16,7 @@
     --good: #0aac23; --warn: #fbb315; --serious: #f18a59; --bad: #dc3c3d;
     /* data series, dark-surface steps */
     --s1: #338ced; --s2: #e76624; --grid: #303030; --track: #1f2f45;
+    --barh: 32px;
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
@@ -25,7 +26,7 @@
   svg.i { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 
   /* ---------- toolbar ---------- */
-  #bar { position: relative; z-index: 20; height: 32px; display: flex; align-items: center; gap: 10px; padding: 0 8px 0 10px;
+  #bar { position: relative; z-index: 20; height: var(--barh); display: flex; align-items: center; gap: 10px; padding: 0 8px 0 10px;
     background: var(--bar); border-bottom: 1px solid var(--line); white-space: nowrap; user-select: none;
     transition: transform .18s ease; }
   #brand { display: flex; align-items: center; gap: 7px; font-weight: 600; letter-spacing: .02em; }
@@ -52,7 +53,7 @@
   #ctl button { border-color: var(--accent); color: var(--accent); }
 
   /* menus */
-  .menu { position: absolute; top: 30px; right: 8px; z-index: 30; min-width: 220px; background: var(--raise); border: 1px solid var(--line);
+  .menu { position: absolute; top: calc(var(--barh) - 2px); right: 8px; max-width: calc(100vw - 16px); z-index: 30; min-width: 220px; background: var(--raise); border: 1px solid var(--line);
     border-radius: 8px; padding: 5px; box-shadow: 0 10px 30px rgba(0,0,0,.45); }
   .menu .item { display: flex; align-items: center; justify-content: space-between; gap: 14px; width: 100%; padding: 7px 9px; border: 0;
     background: transparent; border-radius: 5px; text-align: left; cursor: pointer; }
@@ -64,7 +65,7 @@
   .menu .note { color: var(--dim); padding: 2px 9px 6px; line-height: 1.4; white-space: normal; font-size: 11px; }
 
   /* ---------- screen ---------- */
-  #view { position: absolute; top: 33px; left: 0; right: 0; bottom: 0; overflow: auto; display: grid; place-items: center; }
+  #view { position: absolute; top: calc(var(--barh) + 1px); left: 0; right: 0; bottom: 0; overflow: auto; display: grid; place-items: center; }
   #view.native { place-items: start; }
   canvas#screen { display: block; outline: none; image-rendering: auto; background: #000; touch-action: none; }
   #hint { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 5; background: rgba(20,23,28,.92);
@@ -83,7 +84,7 @@
   body.fs #banner { top: 12px; }
 
   /* ---------- side panel ---------- */
-  #panel { position: absolute; top: 33px; right: 0; bottom: 0; width: 380px; z-index: 12; background: var(--bar);
+  #panel { position: absolute; top: calc(var(--barh) + 1px); right: 0; bottom: 0; width: 380px; z-index: 12; background: var(--bar);
     border-left: 1px solid var(--line); display: flex; flex-direction: column; box-shadow: -10px 0 30px rgba(0,0,0,.35); }
   body.fs #panel { top: 0; }
   #panel header { display: flex; align-items: center; gap: 6px; padding: 8px; border-bottom: 1px solid var(--line); }
@@ -138,11 +139,99 @@
     max-width: 360px; line-height: 1.4; box-shadow: 0 8px 24px rgba(0,0,0,.4); display: flex; gap: 10px; align-items: center; white-space: normal; }
   .toast.warn { border-left-color: var(--warn); } .toast.bad { border-left-color: var(--bad); } .toast.good { border-left-color: var(--good); }
   .toast button { flex: none; }
+
+  /* ---------- touch: zoom, cursor, keyboard ---------- */
+  #view.zoomed { display: block; overflow: hidden; }
+  #view.zoomed canvas#screen { position: absolute; }
+  #view { touch-action: none; }
+  #rcur { position: fixed; z-index: 6; pointer-events: none; }
+  #kbd { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; opacity: 0; border: 0; padding: 0; resize: none;
+    font-size: 16px; color: transparent; background: transparent; caret-color: transparent; }
+  #keybar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 25; display: flex; gap: 5px; padding: 5px 6px;
+    background: var(--bar); border-top: 1px solid var(--line); overflow-x: auto; user-select: none; }
+  #keybar button { flex: none; min-width: 44px; height: 36px; padding: 0 8px; background: var(--raise); border: 1px solid var(--line);
+    border-radius: 6px; color: var(--text); }
+  #keybar button.on { border-color: var(--accent); color: var(--accent); }
+  #keybar .sp { flex: 1; }
+  body.kb #view { bottom: 47px; }
+  @media (pointer: coarse) {
+    :root { --barh: 42px; }
+    .tb { height: 32px; min-width: 34px; }
+    #bar { gap: 6px; }
+    .menu .item, .menu .row { padding-top: 10px; padding-bottom: 10px; }
+  }
+  @media (max-width: 760px) {
+    #bar { padding: 0 6px; }
+    #bar .stats, #brand .name, #b-scale { display: none; }
+    #panel { width: 100%; }
+    #m-more { width: auto !important; left: 8px; }
+    #hint { white-space: normal; text-align: center; width: max-content; max-width: 90vw; }
+  }
+  /* ---------- phone layout (body.m): tabs at the bottom, sheets ---------- */
+  .m-only { display: none !important; }
+  body.m .m-only { display: inline-flex !important; }
+  body.m .d-only { display: none !important; }
+  .lbl { font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  body.m .lbl { font: 500 10.5px/1.2 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  body.m.embed .lbl { font-size: 10px; }
+  body.m #bar { position: fixed; top: auto; bottom: 0; left: 0; right: 0; height: calc(var(--barh) + 12px + env(safe-area-inset-bottom));
+    padding: 0 2px env(safe-area-inset-bottom); border-bottom: 0; border-top: 1px solid var(--line); gap: 0; transform: none; }
+  body.m #bar > .tb { border: 0; flex: 1; height: 100%; padding: 0 1px; flex-direction: column; gap: 3px; color: var(--dim); border-radius: 0; min-width: 0; }
+  body.m #bar > .tb.on { color: var(--accent); }
+  body.m #bar > .tb svg.i { width: 20px; height: 20px; }
+  body.m #brand, body.m #bar > .spacer, body.m #bar > .stats { display: none; }
+  body.m #b-deck { order: 0; }
+  body.m #b-desk { order: 1; }
+  #b-deck[hidden] { display: none !important; } body.m #b-monitor { order: 2; } body.m #b-files { order: 3; }
+  body.m #b-kbd { order: 4; } body.m #b-keys { order: 5; } body.m #b-more { order: 6; }
+  body.m #view { top: env(safe-area-inset-top); bottom: calc(var(--barh) + 12px + env(safe-area-inset-bottom)); }
+  body.m.kb #bar { display: none; }
+  body.m.kb #view { bottom: 47px; }
+  body.m .menu { position: fixed; top: auto; left: 0 !important; right: 0 !important; bottom: calc(var(--barh) + 12px + env(safe-area-inset-bottom));
+    width: auto !important; max-width: none; max-height: 75vh; overflow: auto; border-radius: 14px 14px 0 0; padding: 0 8px 10px; }
+  body.m #panel { position: fixed; top: env(safe-area-inset-top); bottom: calc(var(--barh) + 12px + env(safe-area-inset-bottom)); width: 100%;
+    border-left: 0; box-shadow: none; }
+  .grab { display: none; }
+  body.m .grab { display: block; padding: 8px 0 6px; touch-action: none; }
+  body.m .grab::before { content: ""; display: block; width: 40px; height: 4px; border-radius: 2px; background: #3a414d; margin: 0 auto; }
+  body.m #ctl { position: fixed; top: calc(env(safe-area-inset-top) + 6px); left: 50%; transform: translateX(-50%); z-index: 8;
+    background: var(--raise); padding: 4px 8px; border-radius: 16px; }
+  body.m #hint { bottom: calc(var(--barh) + 30px); }
+  body.m #toasts { bottom: calc(var(--barh) + 24px + env(safe-area-inset-bottom)); left: 12px; align-items: stretch; }
+  .menu .row .ctl { display: flex; gap: 6px; align-items: center; }
+  /* big numbers on the phone's Monitor tab */
+  body.m .tile { padding: 10px 12px 8px; border-radius: 10px; }
+  body.m .tile .val { font-size: 26px; margin: 6px 0 8px; }
+  body.m .tile canvas { height: 46px; }
+  /* floating mouse buttons (trackpad mode) */
+  #mbtns { position: fixed; right: 10px; bottom: 16px; z-index: 7; display: flex; gap: 8px; align-items: flex-end; touch-action: none; user-select: none; }
+  body.m #mbtns { bottom: calc(var(--barh) + 24px + env(safe-area-inset-bottom)); }
+  body.kb #mbtns { bottom: 58px; }
+  #mbtns button { width: 54px; height: 54px; border-radius: 50%; border: 1px solid var(--line); background: rgba(27,31,38,.8); color: var(--text); font-weight: 600; }
+  #mbtns button.on, #mbtns .strip.on { border-color: var(--accent); color: var(--accent); }
+  #mbtns .strip { width: 36px; height: 124px; border-radius: 18px; border: 1px solid var(--line); background: rgba(27,31,38,.8); display: grid;
+    place-items: center; color: var(--dim); font-size: 11px; writing-mode: vertical-rl; }
+  /* magnifier */
+  #loupe { position: fixed; z-index: 9; width: 140px; height: 140px; border-radius: 50%; border: 2px solid var(--accent); pointer-events: none;
+    box-shadow: 0 6px 20px rgba(0,0,0,.5); background: #000; }
+  /* shortcuts */
+  .menu h4 { margin: 8px 9px 2px; color: var(--dim); font-weight: 400; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+  .menu .edit { display: grid; gap: 6px; padding: 6px 9px; }
+  .menu .edit input, .menu .edit select { background: var(--bar); border: 1px solid var(--line); border-radius: 5px; padding: 7px; color: var(--text); width: 100%; }
+  .menu .item .x { color: var(--bad); padding: 0 6px; }
+  /* alerts */
+  .alerts label { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; gap: 10px; }
+  .alerts .note { color: var(--dim); line-height: 1.4; margin: 4px 0 6px; }
+  .alerts .w { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; }
+  td .bell { background: none; border: 0; cursor: pointer; padding: 0 2px; filter: grayscale(1); opacity: .4; }
+  td .bell.on { filter: none; opacity: 1; }
 </style>
 </head>
 <body>
 <div id="bar">
-  <div id="brand"><span id="dot"></span>spark-monitor</div>
+  <button class="tb m-only" id="b-deck" title="Back to Spark Deck" hidden><svg class="i" viewBox="0 0 16 16"><path d="M10 3 5 8l5 5"/></svg><span class="lbl">Deck</span></button>
+  <button class="tb m-only" id="b-desk" title="Desktop"><svg class="i" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="8.5" rx="1"/><path d="M5.5 13.5h5M8 11v2.5"/></svg><span class="lbl">Desktop</span></button>
+  <div id="brand"><span id="dot"></span><span class="name">spark-monitor</span></div>
   <div class="stats">
     <span class="chip" id="c-cpu">CPU <b id="s-cpu">–</b><i class="flag">▲</i></span>
     <span class="chip" id="c-mem">RAM <b id="s-mem">–</b><i class="flag">▲</i></span>
@@ -152,7 +241,7 @@
   </div>
   <div class="spacer"></div>
   <div class="stats" title="Frames per second · bandwidth · round-trip latency">
-    <span><b id="s-fps">0</b> fps</span><span><b id="s-bw">0</b></span>
+    <span><b id="s-fps">0</b> fps</span><span><b id="s-bw">0</b></span><span title="Data used this session"><b id="s-data">0 MB</b></span>
     <span class="chip"><span class="ldot" id="rtt-dot"></span><b id="s-rtt">–</b></span>
   </div>
   <select id="mode" class="tb" title="Image mode">
@@ -164,33 +253,42 @@
   </select>
   <span id="ctl" hidden></span>
   <button class="tb" id="b-audio" title="Play desktop sound"><svg class="i" viewBox="0 0 16 16"><path d="M2 6h3l4-3v10L5 10H2z"/><path id="snd-waves" d="M11.5 5.5a3.5 3.5 0 0 1 0 5M13.5 3.5a6.5 6.5 0 0 1 0 9" opacity=".35"/></svg></button>
-  <button class="tb" id="b-keys" title="Send special keys">Keys ▾</button>
-  <button class="tb" id="b-monitor" title="System monitor"><svg class="i" viewBox="0 0 16 16"><path d="M1.5 9h3l2-5 3 8 2-4h3"/></svg></button>
-  <button class="tb" id="b-files" title="Transfer files (~/Downloads)"><svg class="i" viewBox="0 0 16 16"><path d="M1.5 4.5v8h13v-7h-7l-1.5-1.5h-4.5z"/></svg></button>
-  <button class="tb" id="b-more" title="More">⋯</button>
-  <button class="tb" id="b-scale" title="Fit to window / actual pixels">Fit</button>
+  <button class="tb" id="b-kbd" title="Keyboard" hidden><svg class="i" viewBox="0 0 16 16"><rect x="1.5" y="4" width="13" height="8.5" rx="1.5"/><path d="M4 7h.01M6.5 7h.01M9 7h.01M11.5 7h.01M5 10h6"/></svg><span class="lbl m-only">Keyboard</span></button>
+  <button class="tb" id="b-keys" title="Shortcuts"><span class="d-only">Keys ▾</span><svg class="i m-only" viewBox="0 0 16 16"><path d="M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z"/></svg><span class="lbl m-only">Keys</span></button>
+  <button class="tb" id="b-monitor" title="System monitor"><svg class="i" viewBox="0 0 16 16"><path d="M1.5 9h3l2-5 3 8 2-4h3"/></svg><span class="lbl m-only">Monitor</span></button>
+  <button class="tb" id="b-files" title="Transfer files (~/Downloads)"><svg class="i" viewBox="0 0 16 16"><path d="M1.5 4.5v8h13v-7h-7l-1.5-1.5h-4.5z"/></svg><span class="lbl m-only">Files</span></button>
+  <button class="tb" id="b-more" title="More"><span class="d-only">⋯</span><svg class="i m-only" viewBox="0 0 16 16"><path d="M3 8h.01M8 8h.01M13 8h.01" stroke-width="2.6"/></svg><span class="lbl m-only">More</span></button>
+  <button class="tb d-only" id="b-scale" title="Fit to window / actual pixels">Fit</button>
   <button class="tb" id="b-full" title="Fullscreen (also captures shortcuts like Ctrl+W in Chrome/Edge)"><svg class="i" viewBox="0 0 12 12" style="width:12px;height:12px"><path d="M1 4.5V1h3.5M7.5 1H11v3.5M11 7.5V11H7.5M4.5 11H1V7.5"/></svg></button>
 
-  <div class="menu" id="m-keys" hidden>
-    <button class="item" data-keys="125">Activities / Super <kbd>❖</kbd></button>
-    <button class="item" data-keys="56,15">Switch window <kbd>Alt+Tab</kbd></button>
-    <button class="item" data-keys="56,62">Close window <kbd>Alt+F4</kbd></button>
-    <button class="item" data-keys="29,56,20">Open terminal <kbd>Ctrl+Alt+T</kbd></button>
-    <button class="item" data-keys="125,38">Lock screen <kbd>Super+L</kbd></button>
-    <button class="item" data-keys="99">Screenshot <kbd>PrtSc</kbd></button>
-    <button class="item" data-keys="87">Fullscreen app <kbd>F11</kbd></button>
-    <button class="item" data-keys="1">Escape <kbd>Esc</kbd></button>
-    <div class="sep"></div>
-    <button class="item" data-keys="29,56,111">Log out dialog <kbd>Ctrl+Alt+Del</kbd></button>
-  </div>
+  <div class="menu" id="m-keys" hidden></div>
   <div class="menu" id="m-more" style="width:320px" hidden>
+    <div class="grab"></div>
+    <div class="row m-only" id="mm-view">Picture <span class="ctl" id="mm-ctl"></span></div>
+    <div class="row">Phone mode <select id="phone"><option value="off">Off</option><option value="auto">Follow my phone</option><option value="portrait">Portrait</option><option value="landscape">Landscape</option><option value="tablet">Tablet</option></select></div>
+    <label class="row" id="phone-auto-row" hidden>Turn on when this phone connects <input type="checkbox" id="phone-auto"></label>
+    <div class="note" id="phone-note">Rotates and enlarges the Spark's real desktop for a phone. Put back when you turn it off, when another device takes control, or 10 s after this phone leaves.</div>
+    <div class="row">Data saver <select id="saver"><option value="auto">Auto (mobile data)</option><option value="on">On</option><option value="off">Off</option></select></div>
+    <div class="note" id="saver-note">Half resolution, up to 12 fps: about 4–6× less data. Used this session: <b id="s-data2">0 MB</b></div>
+    <label class="row" id="mbtn-row" hidden>Mouse buttons on screen <input type="checkbox" id="mbtn"></label>
+    <div class="sep"></div>
     <div class="row">Resolution <select id="res"><option value="native">Native</option><option value="auto">Match window</option></select></div>
     <div class="note" id="res-note">Changes the real screen too. Restored when everyone disconnects.</div>
+    <div class="row" id="touch-row" hidden>Touch <select id="touch"><option value="trackpad">Trackpad</option><option value="direct">Tap where you touch</option></select></div>
+    <div class="note" id="touch-note" hidden></div>
     <label class="row" id="cmd-wrap" hidden title="Send Cmd as Ctrl, so Cmd+C / Cmd+V work like on a Mac">Cmd ⌘ acts as Ctrl <input type="checkbox" id="cmd"></label>
+    <div class="sep"></div>
+    <button class="item" id="i-paste">Paste from this device <kbd>types it</kbd></button>
+    <button class="item" id="i-copy">Copy from Spark</button>
     <div class="sep"></div>
     <button class="item" id="i-shot">Save screenshot (PNG)</button>
     <button class="item" id="i-refresh">Redraw screen</button>
     <div class="sep"></div>
+    <div id="remote-row" hidden>
+      <div class="row">From anywhere (Tailscale) <button class="tb" id="i-remote">Copy link</button></div>
+      <div class="note" id="remote-note"></div>
+      <div class="sep"></div>
+    </div>
     <button class="item" id="i-install">Install as app</button>
     <button class="item" id="i-mac">Download Mac launcher <kbd>.command</kbd></button>
     <button class="item" id="i-win">Download Windows launcher <kbd>.bat</kbd></button>
@@ -198,10 +296,23 @@
 </div>
 
 <div id="view"><canvas id="screen" tabindex="0" width="1280" height="720"></canvas></div>
+<img id="rcur" alt="" hidden>
+<canvas id="loupe" width="280" height="280" hidden></canvas>
+<div id="mbtns" hidden><div class="strip" id="mb-scroll">scroll</div><button id="mb-r">R</button><button id="mb-l">L</button></div>
+<textarea id="kbd" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Keyboard input"></textarea>
+<div id="keybar" hidden>
+  <button data-k="1">Esc</button><button data-k="15">Tab</button>
+  <button data-mod="29">Ctrl</button><button data-mod="56">Alt</button><button data-mod="125">❖</button><button data-mod="42">Shift</button>
+  <button data-k="105">←</button><button data-k="103">↑</button><button data-k="108">↓</button><button data-k="106">→</button>
+  <button data-k="102">Home</button><button data-k="107">End</button><button data-k="104">PgUp</button><button data-k="109">PgDn</button>
+  <button data-k="111">Del</button><button id="kb-paste">Paste</button>
+  <span class="sp"></span><button id="kb-hide" title="Hide keyboard">⌄</button>
+</div>
 <div id="hint" hidden></div>
 <div id="banner" hidden><span id="banner-msg"></span><button class="tb" id="banner-btn" hidden></button></div>
 
 <aside id="panel" hidden>
+  <div class="grab" id="panel-grab"></div>
   <header>
     <button class="tab" data-tab="monitor">Monitor</button>
     <button class="tab" data-tab="files">Files</button>
@@ -214,7 +325,18 @@
     <div class="meter"><div class="lab"><span>Disk (/)</span><b id="m-disk">–</b></div><div class="track"><div class="fill" id="f-disk"></div></div></div>
     <div class="info" id="info"></div>
     <div class="sect"><span>Top processes (CPU, % of one core)</span></div>
-    <table><thead><tr><th>Process</th><th class="n">PID</th><th class="n">CPU</th><th class="n">Memory</th></tr></thead><tbody id="procs"></tbody></table>
+    <table><thead><tr><th>Process</th><th class="n">PID</th><th class="n">CPU</th><th class="n">Memory</th><th title="Tell my phone when it ends"></th></tr></thead><tbody id="procs"></tbody></table>
+    <div class="sect"><span>Phone alerts</span><button class="tb" id="al-test">Send test</button></div>
+    <div class="alerts">
+      <div class="note" id="al-via">…</div>
+      <label>Memory almost full (93%) <input type="checkbox" data-al="memory"></label>
+      <label>A program killed for running out of memory <input type="checkbox" data-al="oom"></label>
+      <label>Spark back online after a reboot <input type="checkbox" data-al="boot"></label>
+      <label>GPU hot (85 °C) <input type="checkbox" data-al="gpuHot"></label>
+      <div class="note" id="al-gpu-note" hidden>Spark Deck already sends this one, so spark-monitor stays quiet.</div>
+      <div class="note">Tap 🔔 next to a process to be told when it ends, or is killed for running out of memory.</div>
+      <div id="al-watch"></div>
+    </div>
   </div>
   <div class="body files" id="tab-files" hidden>
     <div class="btnrow"><button class="tb" id="f-up">Upload files…</button><button class="tb" id="f-reload">Refresh</button></div>
@@ -243,7 +365,12 @@ const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 const hasVideo = "VideoDecoder" in window;
 
 // ---------- settings ----------
-const settings = Object.assign({ fit: true, cmdCtrl: isMac, mode: "auto", res: "native", panel: null, tab: "monitor" },
+const coarse = matchMedia("(pointer: coarse)").matches;
+// A phone: tabs at the bottom, sheets, pause while another tab is shown.
+const mobile = coarse && Math.min(screen.width, screen.height) < 600;
+if (mobile) document.body.classList.add("m");
+const settings = Object.assign({ fit: true, cmdCtrl: isMac, mode: "auto", res: "native", panel: null, tab: "monitor", touch: "trackpad",
+  phone: "off", phoneAuto: false, saver: "auto", mbtn: true },
   JSON.parse(localStorage.getItem("sm-settings") || "{}"));
 if (settings.mode === "video" && !hasVideo) settings.mode = "auto";
 const save = () => localStorage.setItem("sm-settings", JSON.stringify(settings));
@@ -252,7 +379,7 @@ $("cmd").checked = settings.cmdCtrl;
 $("mode").value = settings.mode;
 if (!hasVideo) {
   const o = $("mode").querySelector('[value="video"]');
-  o.disabled = true; o.textContent = "Video (unsupported here)"; o.title = "Needs WebCodecs: Chrome, Edge or Safari, opened via localhost";
+  o.disabled = true; o.textContent = "Video (unsupported here)"; o.title = "Needs WebCodecs: Chrome, Edge or Safari, opened via localhost or https";
 }
 
 // ---------- small UI helpers ----------
@@ -326,7 +453,7 @@ $("token").onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") $("g
 let serverStopped = false;
 let ws = null, W = 0, H = 0, retry = 0, everOpened = false, control = true, viewers = 1, retryAt = 0, retryTimer = null;
 let drawChain = Promise.resolve();
-let frames = 0, bytes = 0, rtt = null, autoQ = null;
+let frames = 0, bytes = 0, rtt = null, autoQ = null, dataUsed = 0;
 
 function setDot(state) { $("dot").className = state; }
 function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
@@ -349,12 +476,14 @@ async function connect() {
   ws.binaryType = "arraybuffer";
   let opened = false, said_bye = false;
   ws.onopen = () => {
-    opened = everOpened = true; retry = 0; serverStopped = false; setDot("ok"); banner(null);
+    opened = everOpened = true; retry = 0; serverStopped = false; setDot("ok"); banner(null); remote.load();
     applyMode();
+    view_.sentPause = null; view_.update(); saver.apply();
     if (audio.on) audio.request();
     canvas.focus();
   };
   ws.onmessage = (e) => {
+    dataUsed += typeof e.data === "string" ? e.data.length : e.data.byteLength;
     if (typeof e.data === "string") {
       const m = JSON.parse(e.data);
       if (m.t === "bye") said_bye = true;
@@ -383,6 +512,7 @@ function onText(m) {
   switch (m.t) {
     case "init":
       W = m.w; H = m.h;
+      if (mobileReady) mouseBtns.update();
       canvas.width = W; canvas.height = H;
       layout();
       if ($("banner").className === "bad" && ws && ws.readyState === 1) banner(null);
@@ -393,8 +523,10 @@ function onText(m) {
     case "notice": toast(m.msg, m.level === "error" ? "bad" : ""); break;
     case "q": autoQ = m.auto ? m.v : null; break;
     case "P": rtt = performance.now() - m.i; break;
-    case "ctl": control = m.control; viewers = m.viewers; updateControl(); break;
+    case "ctl": { const had = control; control = m.control; viewers = m.viewers; updateControl(); if (control && !had) phone.autoApply(); break; }
     case "clip": clipboard.fromRemote(m.text); break;
+    case "clipget": clipboard.onGet(m.text); break;
+    case "phone": phone.onState(m.p); break;
     case "modes": onModes(m); break;
     case "audio": audio.onInfo(m); break;
     case "features": $("res").disabled = false; break;
@@ -425,16 +557,20 @@ function onBinary(buf) {
     const jobs = [];
     for (let i = 0; i < n; i++) {
       const x = dv.getUint16(off, true), y = dv.getUint16(off + 2, true), len = dv.getUint32(off + 8, true);
+      const w = dv.getUint16(off + 4, true), h = dv.getUint16(off + 6, true);
       off += 12;
       const blob = new Blob([new Uint8Array(buf, off, len)], { type: "image/jpeg" });
       off += len;
-      jobs.push(createImageBitmap(blob).then((bm) => [x, y, bm]));
+      jobs.push(createImageBitmap(blob).then((bm) => [x, y, w, h, bm]));
     }
     const decoded = Promise.all(jobs);
     drawChain = drawChain.then(async () => {
       try {
         for (const [sx, sy, w, h, dx, dy] of copies) ctx.drawImage(canvas, sx, sy, w, h, dx, dy, w, h);
-        for (const [x, y, bm] of await decoded) { ctx.drawImage(bm, x, y); bm.close(); }
+        for (const [x, y, w, h, bm] of await decoded) {
+          if (bm.width === w && bm.height === h) ctx.drawImage(bm, x, y); else ctx.drawImage(bm, x, y, w, h);
+          bm.close();
+        }
       } catch (err) { console.error(err); send({ t: "r" }); }
       frames++;
       send({ t: "ack" });
@@ -442,7 +578,10 @@ function onBinary(buf) {
   } else if (type === 2) {
     const hx = dv.getUint16(1, true), hy = dv.getUint16(3, true);
     const reader = new FileReader();
-    reader.onload = () => { canvas.style.cursor = `url(${reader.result}) ${hx} ${hy}, default`; };
+    reader.onload = () => {
+      canvas.style.cursor = `url(${reader.result}) ${hx} ${hy}, default`;
+      $("rcur").src = reader.result; touch.hot = [hx, hy]; touch.placeCursor();
+    };
     reader.readAsDataURL(new Blob([new Uint8Array(buf, 5)], { type: "image/png" }));
   } else if (type === 3) {
     video.configure(new Uint8Array(buf, 1));
@@ -458,6 +597,7 @@ setInterval(() => {
   $("s-bw").textContent = bytes > 1e6 ? `${(bytes / 1e6).toFixed(1)} MB/s` : `${(bytes / 1e3).toFixed(0)} KB/s`;
   frames = 0; bytes = 0;
   $("s-rtt").textContent = rtt == null ? "–" : `${Math.round(rtt)} ms`;
+  $("s-data").textContent = $("s-data2").textContent = fmtBytes(dataUsed);
   $("rtt-dot").className = "ldot " + (rtt == null ? "" : rtt < 50 ? "good" : rtt < 150 ? "warn" : "bad");
   $("mode").title = autoQ != null ? `Image mode (Auto: JPEG quality ${autoQ}, adapted to your network)` : "Image mode";
 }, 1000);
@@ -471,7 +611,7 @@ const video = {
     const codec = "avc1." + [1, 2, 3].map((i) => avcc[i].toString(16).padStart(2, "0")).join("");
     this.dec = new VideoDecoder({
       output: (f) => {
-        drawChain = drawChain.then(() => { ctx.drawImage(f, 0, 0); f.close(); frames++; send({ t: "ack" }); });
+        drawChain = drawChain.then(() => { ctx.drawImage(f, 0, 0, W, H); f.close(); frames++; send({ t: "ack" }); });
       },
       error: (e) => { console.error("video decoder", e); this.dec = null; send({ t: "kf" }); },
     });
@@ -569,6 +709,7 @@ $("mode").onchange = (e) => { settings.mode = e.target.value; save(); applyMode(
 function updateControl() {
   const el = $("ctl");
   el.hidden = control && viewers < 2;
+  if (mobileReady) mouseBtns.update();
   el.innerHTML = "";
   if (!control) {
     const tag = document.createElement("span"); tag.className = "tag"; tag.textContent = "View only"; el.append(tag);
@@ -586,6 +727,8 @@ function updateHint() {
   if (!control) {
     hint.hidden = false; hint.innerHTML = "View only. <b>Click here to take control</b>";
     hint.onclick = () => { send({ t: "take" }); canvas.focus(); };
+  } else if (coarse || touch.used) {
+    hint.hidden = true;
   } else if (document.activeElement !== canvas) {
     hint.hidden = false; hint.innerHTML = "<b>Click the screen</b> to type into it";
     hint.onclick = () => canvas.focus();
@@ -598,11 +741,23 @@ document.addEventListener("focusin", updateHint);
 // ---------- layout ----------
 function layout() {
   if (!W) return;
-  const s = settings.fit ? Math.min(view.clientWidth / W, view.clientHeight / H) : 1 / devicePixelRatio;
-  canvas.style.width = `${Math.floor(W * s)}px`;
-  canvas.style.height = `${Math.floor(H * s)}px`;
+  const vw = view.clientWidth, vh = view.clientHeight;
+  if (!settings.fit) touch.zoom = 1;
+  const s = settings.fit ? Math.min(vw / W, vh / H) * touch.zoom : 1 / devicePixelRatio;
+  const cw = Math.floor(W * s), ch = Math.floor(H * s);
+  canvas.style.width = `${cw}px`;
+  canvas.style.height = `${ch}px`;
+  const zoomed = settings.fit && touch.zoom > 1;
+  view.classList.toggle("zoomed", zoomed);
+  if (zoomed) {
+    // Keep the zoomed screen covering the view (or centered, along an axis where it is smaller).
+    touch.panX = cw <= vw ? (vw - cw) / 2 : Math.min(0, Math.max(vw - cw, touch.panX));
+    touch.panY = ch <= vh ? (vh - ch) / 2 : Math.min(0, Math.max(vh - ch, touch.panY));
+    canvas.style.left = `${Math.round(touch.panX)}px`; canvas.style.top = `${Math.round(touch.panY)}px`;
+  } else { canvas.style.left = canvas.style.top = ""; }
   view.classList.toggle("native", !settings.fit);
   $("b-scale").textContent = settings.fit ? "Fit" : "1:1";
+  touch.placeCursor();
 }
 let resTimer = null;
 addEventListener("resize", () => {
@@ -666,18 +821,16 @@ function toggleMenu(id, btn) {
 $("b-keys").onclick = (e) => { e.stopPropagation(); toggleMenu("m-keys", $("b-keys")); };
 $("b-more").onclick = (e) => { e.stopPropagation(); toggleMenu("m-more", $("b-more")); };
 document.addEventListener("pointerdown", (e) => { if (!e.target.closest(".menu") && !e.target.closest("#b-keys,#b-more")) closeMenus(); });
-document.querySelectorAll("#m-keys .item").forEach((b) => b.onclick = () => {
-  const codes = b.dataset.keys.split(",").map(Number);
-  codes.forEach((c) => send({ t: "k", c, d: true }));
-  [...codes].reverse().forEach((c) => send({ t: "k", c, d: false }));
-  closeMenus(); canvas.focus();
-});
+
 
 function openPanel(tab) {
-  if (!$("panel").hidden && settings.tab === tab) { $("panel").hidden = true; settings.panel = null; }
+  closeMenus();
+  if (!$("panel").hidden && settings.tab === tab && !mobile) { $("panel").hidden = true; settings.panel = null; }
   else { $("panel").hidden = false; settings.tab = tab; settings.panel = tab; }
   save(); showTab();
 }
+function closePanel() { $("panel").hidden = true; settings.panel = null; save(); showTab(); }
+var mobileReady = false;
 function showTab() {
   document.querySelectorAll("#panel .tab").forEach((t) => t.classList.toggle("on", t.dataset.tab === settings.tab));
   $("tab-monitor").hidden = settings.tab !== "monitor";
@@ -685,13 +838,18 @@ function showTab() {
   $("b-monitor").classList.toggle("on", !$("panel").hidden && settings.tab === "monitor");
   $("b-files").classList.toggle("on", !$("panel").hidden && settings.tab === "files");
   if (!$("panel").hidden && settings.tab === "files") files.load();
-  if (!$("panel").hidden && settings.tab === "monitor") drawCharts();
+  $("b-desk").classList.toggle("on", $("panel").hidden);
+  if (!mobileReady) return;   // the parts below are set up further down
+  if (!$("panel").hidden && settings.tab === "monitor") { drawCharts(); alerts.load(); }
+  view_.update();
 }
 document.querySelectorAll("#panel .tab").forEach((t) => t.onclick = () => { settings.tab = t.dataset.tab; save(); showTab(); });
 $("b-monitor").onclick = () => openPanel("monitor");
 $("b-files").onclick = () => openPanel("files");
-$("panel-close").onclick = () => { $("panel").hidden = true; settings.panel = null; save(); showTab(); canvas.focus(); };
-if (settings.panel) { $("panel").hidden = false; settings.tab = settings.panel; }
+$("panel-close").onclick = () => { closePanel(); canvas.focus(); };
+$("b-desk").onclick = () => { closeMenus(); closePanel(); };
+// On a phone, start on the Desktop tab.
+if (settings.panel && !mobile) { $("panel").hidden = false; settings.tab = settings.panel; }
 showTab();
 
 // More menu actions
@@ -817,11 +975,11 @@ function hover(t, cv, e) {
   tip.style.top = `${e.clientY + 14}px`;
 }
 
-const alerts = {};
+const tempAlerted = {};
 function tempAlert(key, v, limit, msg) {
   if (v == null) return;
-  if (v >= limit && !alerts[key]) { alerts[key] = true; toast(msg(v), "bad", null, 10000); }
-  else if (v < limit - 5) alerts[key] = false;
+  if (v >= limit && !tempAlerted[key]) { tempAlerted[key] = true; toast(msg(v), "bad", null, 10000); }
+  else if (v < limit - 5) tempAlerted[key] = false;
 }
 
 function onStats(m) {
@@ -861,6 +1019,12 @@ function onStats(m) {
     for (const [v, cls] of [[p.name, "name"], [p.pid, "n"], [`${p.cpu.toFixed(1)}%`, "n"], [fmtBytes(p.rss), "n"]]) {
       const td = document.createElement("td"); td.className = cls; td.textContent = v; tr.append(td);
     }
+    const td = document.createElement("td"), bell = document.createElement("button");
+    const on = alerts.watching(p.pid);
+    bell.className = "bell" + (on ? " on" : ""); bell.textContent = "🔔";
+    bell.title = on ? "Watching: tap to stop" : "Tell my phone when this process ends";
+    bell.onclick = () => alerts.toggleWatch(p.pid, p.name);
+    td.append(bell); tr.append(td);
     tb.append(tr);
   }
   drawCharts();
@@ -968,14 +1132,16 @@ function toRemote(e) {
   };
 }
 canvas.addEventListener("pointermove", (e) => {
-  if (!W || !control) return;
+  if (e.pointerType === "touch" || !W || !control) return;
   const first = !pendingMove;
   pendingMove = toRemote(e);
+  touch.cur.x = pendingMove.x; touch.cur.y = pendingMove.y;
   if (first) requestAnimationFrame(() => { send({ t: "m", ...pendingMove }); pendingMove = null; });
 });
 const btnMap = { 0: 1, 1: 2, 2: 3, 3: 8, 4: 9 }; // browser -> X button
 const heldButtons = new Set();
 canvas.addEventListener("pointerdown", (e) => {
+  if (e.pointerType === "touch") return;
   canvas.focus();
   if (!control) return;
   canvas.setPointerCapture(e.pointerId);
@@ -985,6 +1151,7 @@ canvas.addEventListener("pointerdown", (e) => {
   e.preventDefault();
 });
 canvas.addEventListener("pointerup", (e) => {
+  if (e.pointerType === "touch") return;
   const b = btnMap[e.button]; if (!b || !heldButtons.has(b)) return;
   send({ t: "m", ...toRemote(e) });
   heldButtons.delete(b); send({ t: "b", b, d: false });
@@ -1002,6 +1169,557 @@ canvas.addEventListener("wheel", (e) => {
   if (ny) { send({ t: "w", b: ny > 0 ? 5 : 4, n: Math.min(Math.abs(ny), 20) }); wheelY -= ny * STEP; }
   if (nx) { send({ t: "w", b: nx > 0 ? 7 : 6, n: Math.min(Math.abs(nx), 20) }); wheelX -= nx * STEP; }
 }, { passive: false });
+
+// ---------- touch: trackpad / direct, pinch zoom, phone keyboard ----------
+// Trackpad (default): drag moves the pointer, tap clicks, hold then drag drags.
+// Direct: tap clicks where you touch, drag drags, hold right-clicks.
+// Both: two-finger tap right-clicks, two fingers scroll, pinch zooms, three-finger tap middle-clicks.
+const touch = {
+  used: false, zoom: 1, panX: 0, panY: 0, hot: [0, 0],
+  cur: { x: 0, y: 0 },          // remote pointer position (remote pixels)
+  pts: new Map(),               // pointerId -> { x, y, x0, y0 }
+  g: null,                      // current gesture
+  fitScale() { return Math.min(view.clientWidth / W, view.clientHeight / H); },
+  placeCursor() {
+    const img = $("rcur");
+    if (!touch.used || !W || !img.src) { img.hidden = true; return; }
+    const r = canvas.getBoundingClientRect(), k = r.width / W;
+    img.hidden = false;
+    img.style.left = `${r.left + touch.cur.x * k - touch.hot[0]}px`;
+    img.style.top = `${r.top + touch.cur.y * k - touch.hot[1]}px`;
+  },
+  moveTo(x, y) {
+    touch.cur.x = Math.max(0, Math.min(W - 1, x));
+    touch.cur.y = Math.max(0, Math.min(H - 1, y));
+    touch.placeCursor();
+    if (!control) return;
+    const first = !pendingMove;
+    pendingMove = { x: Math.round(touch.cur.x), y: Math.round(touch.cur.y) };
+    if (first) requestAnimationFrame(() => { if (pendingMove) send({ t: "m", ...pendingMove }); pendingMove = null; });
+  },
+  flushMove() { if (pendingMove) { send({ t: "m", ...pendingMove }); pendingMove = null; } },
+  click(b) { if (!control) return; touch.flushMove(); send({ t: "b", b, d: true }); send({ t: "b", b, d: false }); },
+  press(b, d) {
+    if (!control) return;
+    touch.flushMove();
+    if (d) heldButtons.add(b); else heldButtons.delete(b);
+    send({ t: "b", b, d });
+  },
+  // Zoomed in, the view follows the pointer near the edges.
+  follow() {
+    if (touch.zoom <= 1) return;
+    const s = touch.fitScale() * touch.zoom, m = 48;
+    const x = touch.panX + touch.cur.x * s, y = touch.panY + touch.cur.y * s;
+    const vw = view.clientWidth, vh = view.clientHeight;
+    if (x < m) touch.panX += m - x; else if (x > vw - m) touch.panX -= x - (vw - m);
+    if (y < m) touch.panY += m - y; else if (y > vh - m) touch.panY -= y - (vh - m);
+    layout();
+  },
+  // Zoom so the remote point `p` sits under the client point `c`.
+  zoomTo(z, c, p) {
+    touch.zoom = z < 1.03 ? 1 : Math.min(6, z);
+    const vr = view.getBoundingClientRect(), s = touch.fitScale() * touch.zoom;
+    touch.panX = c.x - vr.left - p.x * s;
+    touch.panY = c.y - vr.top - p.y * s;
+    layout();
+  },
+};
+const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+const gap = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const LONG_MS = 450, TAP_PX = 9, SCROLL_PX = 26;
+
+function touchHelp() {
+  if (localStorage.getItem("sm-touch-help")) return;
+  localStorage.setItem("sm-touch-help", "1");
+  toast(settings.touch === "trackpad"
+    ? "Trackpad: drag to move · tap to click · hold, then drag to drag · two-finger tap = right-click · two fingers scroll · pinch to zoom. Change it in ⋯"
+    : "Tap to click · drag to drag · hold for a magnifier, let go to click · two-finger tap = right-click · two-finger double-tap = zoom. Change it in ⋯", "", null, 9000);
+}
+
+canvas.addEventListener("pointerdown", (e) => {
+  if (e.pointerType !== "touch" || !W) return;
+  e.preventDefault();
+  if (!touch.used) { touch.used = true; $("touch-row").hidden = false; updateHint(); touchHelp(); mouseBtns.update(); }
+  canvas.setPointerCapture(e.pointerId);
+  touch.pts.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY });
+  const n = touch.pts.size, now = performance.now();
+  if (n === 1) {
+    const g = touch.g = { kind: "one", moved: false, held: false, done: false, t0: now };
+    if (settings.touch === "direct") { const p = toRemote(e); touch.moveTo(p.x, p.y); }
+    g.timer = setTimeout(() => {
+      if (touch.g !== g || g.moved || touch.pts.size !== 1) return;
+      navigator.vibrate?.(15);
+      if (settings.touch === "trackpad") { touch.press(1, true); g.held = true; }   // drag mode
+      else { g.loupe = true; loupe.show(touch.pts.values().next().value.x, touch.pts.values().next().value.y); }  // aim, let go to click
+    }, LONG_MS);
+  } else if (n === 2) {
+    const old = touch.g;
+    if (old) { clearTimeout(old.timer); if (old.held) touch.press(1, false); if (old.loupe) loupe.hide(); }
+    const [a, b] = [...touch.pts.values()];
+    const c = mid(a, b), r = canvas.getBoundingClientRect();
+    touch.g = { kind: "two", mode: null, d0: gap(a, b), c0: c, last: c, z0: touch.zoom, t0: now, ax: 0, ay: 0,
+      anchor: { x: (c.x - r.left) * W / r.width, y: (c.y - r.top) * H / r.height } };
+  } else {
+    if (touch.g?.kind !== "many") { clearTimeout(touch.g?.timer); touch.g = { kind: "many", t0: now, moved: false }; }
+  }
+});
+
+canvas.addEventListener("pointermove", (e) => {
+  const p = touch.pts.get(e.pointerId);
+  if (e.pointerType !== "touch" || !p || !touch.g) return;
+  e.preventDefault();
+  const px = p.x, py = p.y;
+  p.x = e.clientX; p.y = e.clientY;
+  const g = touch.g;
+  if (g.kind === "one") {
+    if (g.loupe) { const q = toRemote(e); touch.moveTo(q.x, q.y); loupe.draw(p.x, p.y); return; }
+    if (!g.moved && Math.hypot(p.x - p.x0, p.y - p.y0) < TAP_PX) return;
+    if (!g.moved) {
+      g.moved = true; clearTimeout(g.timer);
+      if (settings.touch === "direct" && !g.done) { touch.press(1, true); g.held = true; }
+    }
+    if (settings.touch === "trackpad") {
+      const r = canvas.getBoundingClientRect(), dx = p.x - px, dy = p.y - py;
+      const v = Math.hypot(dx, dy), accel = v > 14 ? 2 : v > 6 ? 1.4 : 1;   // fast flicks travel further
+      touch.moveTo(touch.cur.x + dx * W / r.width * accel, touch.cur.y + dy * H / r.height * accel);
+      touch.follow();
+    } else {
+      const q = toRemote(e); touch.moveTo(q.x, q.y);
+    }
+  } else if (g.kind === "two" && touch.pts.size === 2) {
+    const [a, b] = [...touch.pts.values()];
+    const c = mid(a, b), d = gap(a, b);
+    if (!g.mode) {
+      if (Math.abs(d - g.d0) > 28) g.mode = "pinch";
+      else if (gap(c, g.c0) > 12) g.mode = "scroll";
+    }
+    if (g.mode === "pinch") touch.zoomTo(g.z0 * d / g.d0, c, g.anchor);
+    else if (g.mode === "scroll" && control) {
+      // Natural scrolling: content follows the fingers.
+      g.ay += c.y - g.last.y; g.ax += c.x - g.last.x;
+      while (Math.abs(g.ay) >= SCROLL_PX) { send({ t: "w", b: g.ay > 0 ? 4 : 5, n: 1 }); g.ay -= Math.sign(g.ay) * SCROLL_PX; }
+      while (Math.abs(g.ax) >= SCROLL_PX) { send({ t: "w", b: g.ax > 0 ? 6 : 7, n: 1 }); g.ax -= Math.sign(g.ax) * SCROLL_PX; }
+    }
+    g.last = c;
+  } else if (g.kind === "many" && Math.hypot(p.x - p.x0, p.y - p.y0) > TAP_PX) g.moved = true;
+});
+
+function touchEnd(e, cancelled) {
+  if (e.pointerType !== "touch" || !touch.pts.has(e.pointerId)) return;
+  e.preventDefault();
+  touch.pts.delete(e.pointerId);
+  const g = touch.g;
+  if (!g || touch.pts.size) return;
+  const quick = performance.now() - g.t0 < 300;
+  clearTimeout(g.timer);
+  if (g.kind === "one") {
+    if (g.loupe) { loupe.hide(); if (!cancelled) touch.click(1); }
+    else if (g.held) touch.press(1, false);
+    else if (!g.moved && !g.done && !cancelled) touch.click(1);
+  } else if (g.kind === "two" && !g.mode && quick && !cancelled) {
+    // A second two-finger tap soon after toggles zoom; a single one is a right-click.
+    const prev = touch.twoTap;
+    if (prev && performance.now() - prev.t < 320 && gap(prev.c, g.c0) < 80) {
+      clearTimeout(prev.timer); touch.twoTap = null;
+      if (touch.zoom > 1) touch.zoomTo(1, g.c0, g.anchor); else touch.zoomTo(2.5, g.c0, g.anchor);
+    } else {
+      const at = g.c0;
+      touch.twoTap = { t: performance.now(), c: at, timer: setTimeout(() => {
+        touch.twoTap = null;
+        if (settings.touch === "direct") { const r = canvas.getBoundingClientRect(); touch.moveTo((at.x - r.left) * W / r.width, (at.y - r.top) * H / r.height); }
+        touch.click(3);
+      }, 260) };
+    }
+  } else if (g.kind === "many" && !g.moved && quick && !cancelled) touch.click(2);
+  touch.g = null;
+}
+canvas.addEventListener("pointerup", (e) => touchEnd(e, false));
+canvas.addEventListener("pointercancel", (e) => touchEnd(e, true));
+
+$("touch").value = settings.touch;
+$("touch").onchange = (e) => { settings.touch = e.target.value; save(); closeMenus(); mouseBtns.update(); };
+$("touch-row").hidden = !coarse;
+
+// Phone keyboard. Soft keyboards give characters (often keyCode 229) rather than keys, so a hidden
+// textarea collects them: the difference from the previous text is sent as backspaces plus text.
+// It keeps a few spaces in it so a backspace always has something to delete.
+const kbd = $("kbd"), KBD_FILL = " ".repeat(12);
+const kb = { prev: "", composing: false, mods: new Set() };
+const NAMED = { Enter: 28, Backspace: 14, Tab: 15, Escape: 1, ArrowLeft: 105, ArrowRight: 106, ArrowUp: 103, ArrowDown: 108,
+  Delete: 111, Home: 102, End: 107, PageUp: 104, PageDown: 109 };
+function kbdReset() { kbd.value = KBD_FILL; kbd.setSelectionRange(KBD_FILL.length, KBD_FILL.length); kb.prev = kbd.value; }
+// Sticky modifiers from the key bar apply to the next key or character.
+function withMods(extra, fn) {
+  const mods = [...new Set([...kb.mods, ...extra])];
+  mods.forEach((c) => send({ t: "k", c, d: true }));
+  fn();
+  [...mods].reverse().forEach((c) => send({ t: "k", c, d: false }));
+  if (kb.mods.size) { kb.mods.clear(); document.querySelectorAll("#keybar [data-mod]").forEach((b) => b.classList.remove("on")); }
+}
+const tapKey = (c, extra = []) => withMods(extra, () => { send({ t: "k", c, d: true }); send({ t: "k", c, d: false }); });
+function typeText(text) {
+  text.split("\n").forEach((part, i) => {
+    if (i) tapKey(28);
+    if (!part) return;
+    // With Ctrl/Alt held, one letter is a shortcut: send it as that key.
+    if (kb.mods.size && part.length === 1 && KEYS["Key" + part.toUpperCase()]) tapKey(KEYS["Key" + part.toUpperCase()]);
+    else if (kb.mods.size) withMods([], () => send({ t: "txt", s: part }));
+    else send({ t: "txt", s: part });
+  });
+}
+kbd.addEventListener("input", () => {
+  if (!control) { kbdReset(); return; }
+  const v = kbd.value;
+  let i = 0;
+  while (i < v.length && i < kb.prev.length && v[i] === kb.prev[i]) i++;
+  const del = kb.prev.length - i, add = v.slice(i);
+  kb.prev = v;
+  for (let n = 0; n < del; n++) tapKey(14);
+  if (add) typeText(add);
+  if (!kb.composing && (v.length < 4 || v.length > 200 || !add.trim() || del)) kbdReset();
+});
+kbd.addEventListener("compositionstart", () => { kb.composing = true; });
+kbd.addEventListener("compositionend", () => { kb.composing = false; setTimeout(() => { if (!kb.composing) kbdReset(); }, 0); });
+kbd.addEventListener("keydown", (e) => {
+  if (e.isComposing || e.keyCode === 229 || !control) return;
+  const code = KEYS[e.code];
+  if (code && MODIFIERS.has(code)) return;            // hardware keyboard: sent with the key below
+  const c = (code && (e.ctrlKey || e.altKey || e.metaKey || !(e.key.length === 1))) ? code : NAMED[e.key];
+  if (!c) return;                                       // a character: the input event types it
+  e.preventDefault();
+  const extra = [e.ctrlKey && 29, e.altKey && 56, e.shiftKey && 42, e.metaKey && 125].filter(Boolean);
+  tapKey(c, extra);
+});
+function showKeyboard(on) {
+  document.body.classList.toggle("kb", on);
+  $("keybar").hidden = !on; $("b-kbd").classList.toggle("on", on);
+  if (on) { kbdReset(); kbd.focus({ preventScroll: true }); } else kbd.blur();
+  setTimeout(layout, 300);
+}
+$("b-kbd").hidden = !coarse;
+$("b-kbd").onclick = () => showKeyboard(!document.body.classList.contains("kb"));
+$("kb-hide").onclick = () => showKeyboard(false);
+// Key bar buttons must not take the focus away from the keyboard.
+$("keybar").addEventListener("pointerdown", (e) => e.preventDefault());
+document.querySelectorAll("#keybar [data-k]").forEach((b) => b.onclick = () => { if (control) tapKey(Number(b.dataset.k)); });
+document.querySelectorAll("#keybar [data-mod]").forEach((b) => b.onclick = () => {
+  const c = Number(b.dataset.mod);
+  if (kb.mods.has(c)) kb.mods.delete(c); else kb.mods.add(c);
+  b.classList.toggle("on", kb.mods.has(c));
+});
+
+// ---------- picture on/off: background, other tabs; screen wake lock ----------
+const view_ = {
+  sentPause: null, lock: null,
+  update() {
+    const paused = document.hidden || (mobile && !$("panel").hidden);
+    if (paused !== view_.sentPause && ws && ws.readyState === 1) { view_.sentPause = paused; send({ t: "pause", on: paused }); }
+    view_.wake(!document.hidden);
+    mouseBtns.update();
+  },
+  // Keep the phone's screen on while it shows the Spark.
+  async wake(on) {
+    if (!coarse || !navigator.wakeLock) return;
+    if (on && !view_.lock) {
+      try { view_.lock = await navigator.wakeLock.request("screen"); view_.lock.addEventListener("release", () => { view_.lock = null; }); } catch {}
+    } else if (!on && view_.lock) { view_.lock.release().catch(() => {}); view_.lock = null; }
+  },
+};
+document.addEventListener("visibilitychange", () => {
+  view_.update();
+  // Sound stops with the picture, and comes back with it.
+  if (audio.on) { if (document.hidden) { send({ t: "audio", on: false }); audio.stopPlayback(); } else audio.request(); }
+});
+
+// ---------- data saver ----------
+const saver = {
+  wanted() {
+    if (settings.saver !== "auto") return settings.saver === "on";
+    const c = navigator.connection;
+    return !!c && (c.saveData || c.type === "cellular" || ["slow-2g", "2g", "3g"].includes(c.effectiveType));
+  },
+  apply() { send({ t: "saver", on: saver.wanted() }); $("saver").title = saver.wanted() ? "Data saver is on now" : "Data saver is off now"; },
+};
+$("saver").value = settings.saver;
+$("saver").onchange = (e) => { settings.saver = e.target.value; save(); saver.apply(); };
+navigator.connection?.addEventListener?.("change", () => saver.apply());
+
+// ---------- phone mode (the Spark's own desktop rotated / enlarged) ----------
+const phone = {
+  state: "off",
+  preset() {
+    if (settings.phone !== "auto") return settings.phone;
+    return matchMedia("(orientation: portrait)").matches ? "portrait" : "landscape";
+  },
+  send() { if (control) send({ t: "phone", p: phone.preset() }); },
+  autoApply() { if (settings.phoneAuto && settings.phone !== "off") phone.send(); },
+  onState(p) {
+    phone.state = p;
+    $("phone-note").textContent = p === "off"
+      ? "Rotates and enlarges the Spark's real desktop for a phone. Put back when you turn it off, when another device takes control, or 10 s after this phone leaves."
+      : `The Spark is in ${p} mode now. It goes back to normal when you turn this off, when another device takes control, or 10 s after this phone leaves.`;
+  },
+};
+$("phone").value = settings.phone;
+$("phone-auto").checked = settings.phoneAuto;
+$("phone-auto-row").hidden = !coarse;
+$("phone").onchange = (e) => { settings.phone = e.target.value; save(); phone.send(); };
+$("phone-auto").onchange = (e) => { settings.phoneAuto = e.target.checked; save(); };
+matchMedia("(orientation: portrait)").addEventListener("change", () => { if (settings.phone === "auto" && phone.state !== "off") phone.send(); });
+
+// On a phone the picture settings live in the More sheet.
+if (mobile) { $("mm-ctl").append($("mode"), $("b-audio"), $("b-full")); }
+
+// ---------- shortcuts (editable; stored in this browser) ----------
+const SYSTEM_KEYS = [
+  ["Activities / Super", [125], "❖"], ["Switch window", [56, 15], "Alt+Tab"], ["Close window", [56, 62], "Alt+F4"],
+  ["Open terminal", [29, 56, 20], "Ctrl+Alt+T"], ["Lock screen", [125, 38], "Super+L"], ["Screenshot", [99], "PrtSc"],
+  ["Fullscreen app", [87], "F11"], ["Escape", [1], "Esc"], ["Log out dialog", [29, 56, 111], "Ctrl+Alt+Del"],
+];
+const DEFAULT_SHORTCUTS = [
+  { label: "Copy", keys: "Ctrl+C" }, { label: "Paste", keys: "Ctrl+V" }, { label: "Undo", keys: "Ctrl+Z" },
+  { label: "Redo", keys: "Ctrl+Shift+Z" }, { label: "New tab", keys: "Ctrl+T" }, { label: "Close tab", keys: "Ctrl+W" },
+  { label: "Copy in terminal", keys: "Ctrl+Shift+C" }, { label: "Paste in terminal", keys: "Ctrl+Shift+V" },
+  { label: "nvidia-smi", text: "nvidia-smi\n" }, { label: "git status", text: "git status\n" },
+];
+const KEY_NAMES = { ctrl: 29, control: 29, shift: 42, alt: 56, super: 125, win: 125, cmd: 125, meta: 125, enter: 28, return: 28,
+  esc: 1, escape: 1, tab: 15, space: 57, backspace: 14, delete: 111, del: 111, insert: 110, home: 102, end: 107, pageup: 104,
+  pagedown: 109, pgup: 104, pgdn: 109, up: 103, down: 108, left: 105, right: 106, prtsc: 99, printscreen: 99,
+  minus: 12, "-": 12, equal: 13, "=": 13, comma: 51, ",": 51, period: 52, ".": 52, slash: 53, "/": 53 };
+// "Ctrl+Shift+T" -> evdev codes, or null if a part is unknown.
+function parseCombo(str) {
+  const codes = str.split("+").map((p) => p.trim()).filter(Boolean).map((p) => {
+    const l = p.toLowerCase();
+    if (KEY_NAMES[l]) return KEY_NAMES[l];
+    if (/^[a-z]$/.test(l)) return KEYS["Key" + l.toUpperCase()];
+    if (/^[0-9]$/.test(l)) return KEYS["Digit" + l];
+    if (/^f([1-9]|1[0-2])$/.test(l)) return KEYS["F" + l.slice(1)];
+    return null;
+  });
+  return codes.length && codes.every(Boolean) ? codes : null;
+}
+const pressCombo = (codes) => { codes.forEach((c) => send({ t: "k", c, d: true })); [...codes].reverse().forEach((c) => send({ t: "k", c, d: false })); };
+const shortcuts = {
+  list: JSON.parse(localStorage.getItem("sm-shortcuts") || "null") || DEFAULT_SHORTCUTS,
+  editing: false,
+  save() { localStorage.setItem("sm-shortcuts", JSON.stringify(shortcuts.list)); },
+  run(s) {
+    if (!control) return toast("View only: take control first.", "warn");
+    if (s.text != null) send({ t: "txt", s: s.text });
+    else { const c = parseCombo(s.keys); if (c) pressCombo(c); }
+  },
+  render() {
+    const m = $("m-keys");
+    m.innerHTML = `<div class="grab"></div><h4>Shortcuts</h4>`;
+    const item = (label, kbd, run, del) => {
+      const b = document.createElement("button"); b.className = "item";
+      b.innerHTML = `<span></span><kbd></kbd>`; b.firstChild.textContent = label; b.lastChild.textContent = kbd;
+      if (del) { const x = document.createElement("span"); x.className = "x"; x.textContent = "✕"; x.title = "Remove";
+        x.onclick = (e) => { e.stopPropagation(); del(); }; b.lastChild.replaceWith(x); }
+      b.onclick = () => { run(); closeMenus(); if (!mobile) canvas.focus(); };
+      m.append(b);
+    };
+    shortcuts.list.forEach((s, i) => item(s.label, s.text != null ? s.text.replace(/\n$/, " ⏎") : s.keys, () => shortcuts.run(s),
+      shortcuts.editing ? () => { shortcuts.list.splice(i, 1); shortcuts.save(); shortcuts.render(); } : null));
+    if (shortcuts.editing) {
+      const f = document.createElement("div"); f.className = "edit";
+      f.innerHTML = `<input id="sc-label" placeholder="Name, e.g. Save"><select id="sc-kind"><option value="keys">Keys</option><option value="text">Text to type</option></select>
+        <input id="sc-value" placeholder="Ctrl+S"><button class="tb" id="sc-add">Add</button><button class="tb" id="sc-reset">Restore defaults</button>`;
+      m.append(f);
+      $("sc-kind").onchange = (e) => { $("sc-value").placeholder = e.target.value === "keys" ? "Ctrl+S" : "ls -la⏎ (Enter: end with \\n)"; };
+      $("sc-add").onclick = (e) => {
+        e.stopPropagation();
+        const label = $("sc-label").value.trim(), v = $("sc-value").value, kind = $("sc-kind").value;
+        if (!label || !v) return toast("Give it a name and a value.", "warn");
+        if (kind === "keys" && !parseCombo(v)) return toast(`Unknown keys "${v}". Example: Ctrl+Shift+T`, "warn");
+        shortcuts.list.push(kind === "keys" ? { label, keys: v } : { label, text: v.replace(/\\n/g, "\n") });
+        shortcuts.save(); shortcuts.render();
+      };
+      $("sc-reset").onclick = (e) => { e.stopPropagation(); shortcuts.list = DEFAULT_SHORTCUTS.slice(); shortcuts.save(); shortcuts.render(); };
+    }
+    const ed = document.createElement("button"); ed.className = "item"; ed.style.color = "var(--accent)";
+    ed.textContent = shortcuts.editing ? "Done editing" : "Edit shortcuts…";
+    ed.onclick = (e) => { e.stopPropagation(); shortcuts.editing = !shortcuts.editing; shortcuts.render(); };
+    m.append(ed);
+    m.insertAdjacentHTML("beforeend", `<div class="sep"></div><h4>System</h4>`);
+    for (const [label, codes, kbd] of SYSTEM_KEYS) item(label, kbd, () => { if (control) pressCombo(codes); });
+    sheets.attach(m);
+  },
+};
+
+// ---------- clipboard buttons ----------
+clipboard.getWaiter = null;
+clipboard.onGet = (text) => { const w = clipboard.getWaiter; clipboard.getWaiter = null; if (w) w(text); };
+// Copy from Spark: reserve the clipboard inside the tap, fill it when the text arrives.
+async function copyFromSpark() {
+  closeMenus();
+  const got = new Promise((res) => { clipboard.getWaiter = res; setTimeout(() => res(null), 3000); });
+  send({ t: "clipget" });
+  const blob = got.then((t) => { if (t == null) throw new Error("empty"); return new Blob([t], { type: "text/plain" }); });
+  try {
+    if (window.ClipboardItem && navigator.clipboard?.write) await navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);
+    else await navigator.clipboard.writeText(await (await blob).text());
+    toast("Copied from the Spark", "good");
+  } catch {
+    const t = await got;
+    if (t == null) toast("The Spark's clipboard is empty.", "warn"); else clipboard.offer(t);
+  }
+}
+// Paste from this device: put it on the Spark's clipboard and type it.
+async function pasteFromDevice() {
+  closeMenus();
+  if (!control) return toast("View only: take control first.", "warn");
+  let text;
+  try { text = await navigator.clipboard.readText(); } catch { return toast("This browser did not allow reading the clipboard.", "warn"); }
+  if (!text) return toast("The clipboard here is empty.", "warn");
+  clipboard.lastSent = text;
+  send({ t: "clip", text });
+  if (text.length <= 2000) send({ t: "txt", s: text });
+  else toast("Long text: it is on the Spark's clipboard. Paste it there with Ctrl+V (Ctrl+Shift+V in a terminal).", "", null, 7000);
+}
+$("i-copy").onclick = copyFromSpark;
+$("i-paste").onclick = pasteFromDevice;
+$("kb-paste").onclick = pasteFromDevice;
+
+// ---------- phone alerts ----------
+const alerts = {
+  state: null,
+  watching(pid) { return !!alerts.state?.watch?.some((w) => w.pid === pid); },
+  async load() {
+    try { const r = await api("/api/alerts"); if (r.ok) alerts.state = await r.json(); } catch {}
+    alerts.render();
+  },
+  render() {
+    const s = alerts.state;
+    if (!s) return;
+    $("al-via").innerHTML = s.via === "spark-deck"
+      ? `Sent to your phone through Spark Deck's notifications (<b>${s.server.replace(/^https?:\/\//, "")}</b>).`
+      : s.via === "own" ? `Sent through ntfy at <b>${s.server}</b>.`
+      : `Off: turn on notifications in Spark Deck (Settings › Notifications) and they arrive there.`;
+    document.querySelectorAll("[data-al]").forEach((i) => { i.checked = !!s[i.dataset.al]; i.disabled = !s.via; });
+    $("al-gpu-note").hidden = !s.sparkDeckGpu;
+    const w = $("al-watch"); w.innerHTML = "";
+    for (const x of s.watch) {
+      const row = document.createElement("div"); row.className = "w";
+      row.innerHTML = `<span>🔔 <b></b> <span style="color:var(--dim)"></span></span><button class="tb">Stop</button>`;
+      row.querySelector("b").textContent = x.name;
+      row.querySelector("span span").textContent = `PID ${x.pid}`;
+      row.querySelector("button").onclick = () => alerts.toggleWatch(x.pid, x.name);
+      w.append(row);
+    }
+  },
+  async toggleWatch(pid, name) {
+    const on = alerts.watching(pid);
+    const r = await api(`/api/alerts/watch?pid=${pid}`, { method: on ? "DELETE" : "POST" }).catch(() => null);
+    if (!r?.ok) return toast(`Could not watch ${name}: ${r ? await r.text() : "offline"}`, "bad");
+    if (!on) toast(alerts.state?.via ? `Your phone will be told when ${name} ends.` : `Watching ${name}, but alerts are off: turn on notifications in Spark Deck.`, alerts.state?.via ? "good" : "warn");
+    await alerts.load();
+  },
+};
+document.querySelectorAll("[data-al]").forEach((i) => i.onchange = async () => {
+  const r = await api("/api/alerts", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ [i.dataset.al]: i.checked }) }).catch(() => null);
+  if (r?.ok) { alerts.state = await r.json(); alerts.render(); }
+});
+$("al-test").onclick = async () => {
+  const r = await api("/api/alerts/test", { method: "POST" }).catch(() => null);
+  toast(r?.ok ? "Test alert sent: check your phone." : `Not sent: ${r ? await r.text() : "offline"}`, r?.ok ? "good" : "bad");
+};
+
+// ---------- bottom sheets: swipe down to close ----------
+const sheets = {
+  attach(el, close = closeMenus) {
+    const grab = el.querySelector(".grab");
+    if (!grab || grab.dataset.on) return;
+    grab.dataset.on = "1";
+    let y0 = null;
+    grab.addEventListener("pointerdown", (e) => { y0 = e.clientY; grab.setPointerCapture(e.pointerId); });
+    grab.addEventListener("pointermove", (e) => { if (y0 != null) el.style.transform = `translateY(${Math.max(0, e.clientY - y0)}px)`; });
+    const end = (e) => { if (y0 == null) return; const dy = e.clientY - y0; y0 = null; el.style.transform = ""; if (dy > 60) close(); };
+    grab.addEventListener("pointerup", end); grab.addEventListener("pointercancel", end);
+  },
+};
+sheets.attach($("m-more"));
+sheets.attach($("panel"), closePanel);
+shortcuts.render();
+
+// ---------- on-screen mouse buttons (trackpad mode) ----------
+const mouseBtns = {
+  update() {
+    $("mbtn-row").hidden = !(coarse || touch.used);
+    $("mbtn").checked = settings.mbtn;
+    $("mbtns").hidden = !((coarse || touch.used) && settings.mbtn && settings.touch === "trackpad" && control && W && (!mobile || $("panel").hidden));
+  },
+};
+$("mbtn").onchange = (e) => { settings.mbtn = e.target.checked; save(); mouseBtns.update(); };
+for (const [id, b] of [["mb-l", 1], ["mb-r", 3]]) {
+  const el = $(id);
+  el.addEventListener("pointerdown", (e) => { e.preventDefault(); el.setPointerCapture(e.pointerId); el.classList.add("on"); navigator.vibrate?.(8); touch.press(b, true); });
+  const up = (e) => { if (!el.classList.contains("on")) return; e.preventDefault(); el.classList.remove("on"); touch.press(b, false); };
+  el.addEventListener("pointerup", up); el.addEventListener("pointercancel", up);
+}
+{
+  const strip = $("mb-scroll"); let y = null, acc = 0;
+  strip.addEventListener("pointerdown", (e) => { e.preventDefault(); y = e.clientY; acc = 0; strip.setPointerCapture(e.pointerId); strip.classList.add("on"); });
+  strip.addEventListener("pointermove", (e) => {
+    if (y == null || !control) return;
+    acc += e.clientY - y; y = e.clientY;
+    while (Math.abs(acc) >= 18) { send({ t: "w", b: acc > 0 ? 4 : 5, n: 1 }); acc -= Math.sign(acc) * 18; }
+  });
+  const end = () => { y = null; strip.classList.remove("on"); };
+  strip.addEventListener("pointerup", end); strip.addEventListener("pointercancel", end);
+}
+
+mobileReady = true;
+showTab();
+
+// ---------- magnifier (tap mode: hold, aim, let go to click) ----------
+const loupe = {
+  el: $("loupe"), on: false,
+  show(x, y) { loupe.on = true; loupe.el.hidden = false; loupe.draw(x, y); },
+  hide() { loupe.on = false; loupe.el.hidden = true; },
+  draw(x, y) {
+    const r = canvas.getBoundingClientRect(), k = r.width / W, L = loupe.el.width, mag = 2.5;
+    const src = L / (k * mag * devicePixelRatio) * devicePixelRatio;   // remote pixels shown across the loupe
+    const lc = loupe.el.getContext("2d");
+    lc.fillStyle = "#000"; lc.fillRect(0, 0, L, L);
+    lc.imageSmoothingEnabled = mag * k < 1.5;
+    lc.drawImage(canvas, touch.cur.x - src / 2, touch.cur.y - src / 2, src, src, 0, 0, L, L);
+    lc.strokeStyle = "#76b900"; lc.lineWidth = 2;
+    lc.beginPath(); lc.moveTo(L / 2 - 14, L / 2); lc.lineTo(L / 2 + 14, L / 2); lc.moveTo(L / 2, L / 2 - 14); lc.lineTo(L / 2, L / 2 + 14); lc.stroke();
+    const size = 140;
+    loupe.el.style.left = `${Math.min(innerWidth - size - 4, Math.max(4, x - size / 2))}px`;
+    loupe.el.style.top = `${Math.max(4, y - size - 50)}px`;
+  },
+};
+
+// ---------- inside the Spark Deck app (its WebView) ----------
+// The app's own tab bar is hidden on this screen, so the page offers the way back.
+if (window.ReactNativeWebView) {
+  document.body.classList.add("embed");
+  $("b-deck").hidden = false;
+  $("b-deck").onclick = () => window.ReactNativeWebView.postMessage(JSON.stringify({ t: "back" }));
+  // Tell the app whether the picture is live (it keeps the phone awake only then).
+  document.addEventListener("visibilitychange", () => window.ReactNativeWebView.postMessage(JSON.stringify({ t: "visible", on: !document.hidden })));
+}
+
+// ---------- from anywhere: the Tailscale HTTPS address, if published ----------
+const remote = {
+  url: null,
+  async load() {
+    try {
+      const r = await fetch("/api/remote", { headers: { "X-Token": token } });
+      remote.url = r.ok ? (await r.json()).url : null;
+    } catch { remote.url = null; }
+    $("remote-row").hidden = !remote.url;
+    if (remote.url) $("remote-note").textContent = `${remote.url} — open it on any device signed in to your Tailscale. The link includes your access token.`;
+  },
+};
+$("i-remote").onclick = async () => {
+  const link = `${remote.url}/#token=${token}`;
+  try { await navigator.clipboard.writeText(link); toast("Link copied", "good"); }
+  catch { toast(link, "", null, 15000); }
+  closeMenus();
+};
 
 // ---------- keyboard ----------
 // KeyboardEvent.code -> Linux evdev code (layout independent; the remote layout applies).
@@ -1035,7 +1753,7 @@ function evdev(code) {
   return c;
 }
 function inRemote(e) {
-  return !$("overlay").classList.contains("show") && !e.target.closest("select, input, .menu, #panel");
+  return !$("overlay").classList.contains("show") && !e.target.closest("select, input, textarea, .menu, #panel");
 }
 // "Copy/paste modifier": Ctrl, or Cmd when it is mapped to Ctrl on a Mac.
 const clipMod = (e) => e.ctrlKey || (isMac && settings.cmdCtrl && e.metaKey);

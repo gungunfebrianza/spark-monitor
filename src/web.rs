@@ -31,10 +31,10 @@ fn err(code: StatusCode, msg: impl std::fmt::Display) -> Response {
     (code, msg.to_string()).into_response()
 }
 
-/// Token from the X-Token header (fetch) or ?token= (plain links).
+/// Token from the X-Token header (fetch) or ?token= (plain links); see `App::check_access`.
 async fn authorized(app: &App, headers: &HeaderMap, q: &HashMap<String, String>) -> bool {
     let given = headers.get("x-token").and_then(|v| v.to_str().ok()).or(q.get("token").map(String::as_str));
-    app.check_token(given).await
+    app.check_access(headers, given).await
 }
 
 pub fn downloads_dir() -> PathBuf {
@@ -329,6 +329,9 @@ pub fn manifest() -> String {
         "start_url": "/",
         "scope": "/",
         "display": "standalone",
+        // Installed on a phone: no browser bars, no status bar.
+        "display_override": ["fullscreen", "standalone"],
+        "orientation": "any",
         "background_color": "#0b0d10",
         "theme_color": "#14171c",
         "icons": [
@@ -408,5 +411,78 @@ mod tests {
     fn icon_renders() {
         let png = render_icon(64);
         assert_eq!(&png[1..4], b"PNG");
+    }
+}
+
+/// The address for reaching this server from outside the home, if `tailscale serve` publishes it.
+pub async fn remote(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    axum::Json(serde_json::json!({ "url": crate::tailnet::url(app.port).await })).into_response()
+}
+
+// ---------- alerts (see alerts.rs) ----------
+
+pub async fn alerts_get(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    axum::Json(app.alerts.view()).into_response()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlertSettings {
+    memory: Option<bool>,
+    oom: Option<bool>,
+    boot: Option<bool>,
+    gpu_hot: Option<bool>,
+}
+
+pub async fn alerts_put(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(q): Q,
+    axum::Json(s): axum::Json<AlertSettings>,
+) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    app.alerts.update(s.memory, s.oom, s.boot, s.gpu_hot);
+    axum::Json(app.alerts.view()).into_response()
+}
+
+fn pid_of(q: &HashMap<String, String>) -> Option<u32> {
+    q.get("pid")?.parse().ok()
+}
+
+pub async fn alerts_watch(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    let Some(pid) = pid_of(&q) else { return err(StatusCode::BAD_REQUEST, "pid?") };
+    match app.alerts.watch(pid) {
+        Ok(w) => axum::Json(w).into_response(),
+        Err(e) => err(StatusCode::NOT_FOUND, format!("{e:#}")),
+    }
+}
+
+pub async fn alerts_unwatch(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    let Some(pid) = pid_of(&q) else { return err(StatusCode::BAD_REQUEST, "pid?") };
+    app.alerts.unwatch(pid);
+    axum::Json(app.alerts.view()).into_response()
+}
+
+pub async fn alerts_test(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    match app.alerts.send("spark-monitor test", "Alerts from the Spark reach this phone.", 3, &["bell"], Some(app.port)).await {
+        Ok(()) => axum::Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => err(StatusCode::BAD_GATEWAY, format!("{e:#}")),
     }
 }

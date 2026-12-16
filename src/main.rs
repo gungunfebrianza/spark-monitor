@@ -5,6 +5,7 @@
 //! The client is a single web page embedded in the binary, so any browser
 //! (macOS, Windows) can connect without installing anything.
 
+mod alerts;
 mod audio;
 mod capture;
 mod clipboard;
@@ -12,6 +13,7 @@ mod display;
 mod input;
 mod stats;
 mod sys;
+mod tailnet;
 mod video;
 mod web;
 
@@ -58,7 +60,9 @@ OPTIONS:
   --poll             Capture every frame instead of relying on XDamage
   --token TOKEN      Access token (default: ~/.config/spark-monitor/token,
                      generated on first run)
-  --print-url        Print the URL with the token and exit
+  --print-url        Print the URL with the token (and the Tailscale one,
+                     if published) and exit
+  --notify-boot      Send the back-online phone alert, then exit (run at boot)
   -h, --help         Show this help
 ";
 
@@ -67,6 +71,7 @@ struct Args {
     cfg: capture::Config,
     token: Option<String>,
     print_url: bool,
+    notify_boot: bool,
 }
 
 fn parse_args() -> Result<Args> {
@@ -75,6 +80,7 @@ fn parse_args() -> Result<Args> {
         cfg: capture::Config { fps: 30, quality: 70, hq_quality: 90, poll: false, no_scroll: false },
         token: None,
         print_url: false,
+        notify_boot: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -87,6 +93,7 @@ fn parse_args() -> Result<Args> {
             "--poll" => args.cfg.poll = true,
             "--token" => args.token = Some(val("--token")?),
             "--print-url" => args.print_url = true,
+            "--notify-boot" => args.notify_boot = true,
             "-h" | "--help" => {
                 print!("{USAGE}");
                 std::process::exit(0);
@@ -113,6 +120,13 @@ fn detect_display() {
                 // SAFETY: called before any other threads exist.
                 unsafe { std::env::set_var("DISPLAY", format!(":{n}")) };
             }
+        }
+    }
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+        let bus = format!("/run/user/{uid}/bus");
+        if std::path::Path::new(&bus).exists() {
+            // SAFETY: called before any other threads exist. gsettings (phone mode) needs it.
+            unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={bus}")) };
         }
     }
     if std::env::var_os("XAUTHORITY").is_none() {
@@ -187,11 +201,17 @@ pub struct App {
     /// Serializes failed logins, each followed by a delay: at most ~2 guesses a second.
     fail_lock: tokio::sync::Mutex<()>,
     shutdown: watch::Sender<bool>,
+    tailnet: tailnet::Tailnet,
+    alerts: Arc<alerts::Alerts>,
+    /// Who turned phone mode on, and a counter that cancels pending restores.
+    phone: Mutex<(Option<u64>, u64)>,
 }
 
 impl App {
-    pub async fn check_token(&self, given: Option<&str>) -> bool {
-        if given.is_some_and(|t| ct_eq(t, &self.token)) {
+    /// The token must match, and a request that came through `tailscale serve` must come
+    /// from the owner's own Tailscale account.
+    pub async fn check_access(&self, headers: &axum::http::HeaderMap, given: Option<&str>) -> bool {
+        if given.is_some_and(|t| ct_eq(t, &self.token)) && self.tailnet.allowed(headers).await {
             return true;
         }
         let _guard = self.fail_lock.lock().await;
@@ -245,6 +265,61 @@ impl App {
         }
     }
 
+    fn phone_state(&self) -> std::sync::MutexGuard<'_, (Option<u64>, u64)> {
+        self.phone.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Apply a phone layout for client `id` and tell everyone.
+    async fn set_phone(self: &Arc<Self>, id: u64, p: display::Phone) -> Result<()> {
+        {
+            let mut st = self.phone_state();
+            st.0 = (p != display::Phone::Off).then_some(id);
+            st.1 += 1;
+        }
+        let a = self.clone();
+        let r = tokio::task::spawn_blocking(move || a.display.set_phone(p)).await.map_err(anyhow::Error::from).and_then(|r| r);
+        self.capture.send(capture::Cmd::CheckGeometry);
+        self.broadcast(json!({ "t": "phone", "p": self.display.phone() }));
+        r.map(|_| ())
+    }
+
+    /// Control moved to `id`: phone mode belongs to the phone that asked for it, so another
+    /// viewer taking over gets the normal desktop back.
+    fn control_moved(self: &Arc<Self>, id: u64) {
+        let owner = self.phone_state().0;
+        if let Some(o) = owner
+            && o != id
+            && self.clients().map.contains_key(&o)
+        {
+            let a = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = a.set_phone(id, display::Phone::Off).await {
+                    eprintln!("phone mode: {e:#}");
+                }
+            });
+        }
+    }
+
+    /// The phone that turned phone mode on left: undo it unless it comes back within 10 s.
+    fn phone_owner_left(self: &Arc<Self>, id: u64) {
+        let generation = {
+            let mut st = self.phone_state();
+            if st.0 != Some(id) {
+                return;
+            }
+            st.0 = None;
+            st.1 += 1;
+            st.1
+        };
+        let a = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            if a.phone_state().1 == generation && a.display.phone() != display::Phone::Off {
+                let _ = a.set_phone(0, display::Phone::Off).await;
+            }
+        });
+    }
+
     fn is_controller(&self, id: u64) -> bool {
         self.clients().controller == Some(id)
     }
@@ -266,10 +341,19 @@ fn modes_msg(app: &App) -> Option<serde_json::Value> {
 
 fn main() -> Result<()> {
     let args = parse_args()?;
+    if args.notify_boot {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        return rt.block_on(alerts::notify_boot(args.listen.port()));
+    }
     detect_display();
     let token = load_token(args.token.clone())?;
     if args.print_url {
-        println!("http://localhost:{}/#token={token}", args.listen.port());
+        let port = args.listen.port();
+        println!("http://localhost:{port}/#token={token}");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        if let Some(url) = rt.block_on(tailnet::url(port)) {
+            println!("{url}/#token={token}");
+        }
         return Ok(());
     }
     let input = input::Input::new().context("cannot open X display for input (is the desktop session running?)")?;
@@ -295,7 +379,20 @@ fn main() -> Result<()> {
             next_id: AtomicU64::new(1),
             fail_lock: tokio::sync::Mutex::new(()),
             shutdown,
+            tailnet: tailnet::Tailnet::default(),
+            alerts: Arc::new(alerts::Alerts::load()),
+            phone: Mutex::new((None, 0)),
         });
+        // A crash or kill -9 may have left the screen rotated or scaled: put it back.
+        {
+            let a = app.clone();
+            match tokio::task::spawn_blocking(move || a.display.recover()).await {
+                Ok(Ok(true)) => eprintln!("restored the screen settings the previous run had changed"),
+                Ok(Err(e)) => eprintln!("could not restore earlier screen settings: {e:#}"),
+                _ => {}
+            }
+        }
+        tokio::spawn(app.alerts.clone().run(args.listen.port()));
 
         let static_file = |ctype: &'static str, body: &'static [u8]| {
             get(move || async move { ([(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "no-cache")], body) })
@@ -316,6 +413,10 @@ fn main() -> Result<()> {
             .route("/api/files/upload", post(web::upload).layer(DefaultBodyLimit::disable()))
             .route("/api/screenshot", get(web::screenshot))
             .route("/api/launcher/{os}", get(web::launcher))
+            .route("/api/remote", get(web::remote))
+            .route("/api/alerts", get(web::alerts_get).put(web::alerts_put))
+            .route("/api/alerts/watch", post(web::alerts_watch).delete(web::alerts_unwatch))
+            .route("/api/alerts/test", post(web::alerts_test))
             .with_state(app.clone());
 
         let listener = tokio::net::TcpListener::bind(args.listen)
@@ -374,13 +475,19 @@ async fn wait_for_signal() {
     }
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, Query(q): Query<HashMap<String, String>>, State(app): State<Arc<App>>) -> Response {
-    if !app.check_token(q.get("token").map(String::as_str)).await {
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    State(app): State<Arc<App>>,
+) -> Response {
+    if !app.check_access(&headers, q.get("token").map(String::as_str)).await {
         return (StatusCode::UNAUTHORIZED, "bad token").into_response();
     }
+    let via = if tailnet::proxied(&headers) { " via Tailscale" } else { "" };
     // Input events are tiny; the biggest message is a pasted clipboard.
     let max = clipboard::MAX_CLIP * 2;
-    ws.max_message_size(max).max_frame_size(max).on_upgrade(move |sock| session(sock, app))
+    ws.max_message_size(max).max_frame_size(max).on_upgrade(move |sock| session(sock, app, via))
 }
 
 /// Messages from the browser.
@@ -405,6 +512,21 @@ enum ClientMsg {
     /// Release every held key and button (window lost focus).
     #[serde(rename = "ra")]
     ReleaseAll,
+    /// Stop or resume the picture (app in the background, or another tab shown).
+    #[serde(rename = "pause")]
+    Pause { on: bool },
+    /// Data saver: half resolution, at most 12 frames a second.
+    #[serde(rename = "saver")]
+    Saver { on: bool },
+    /// Ask for the Spark's clipboard ("Copy from Spark").
+    #[serde(rename = "clipget")]
+    ClipGet,
+    /// Phone mode: off, portrait, landscape or tablet.
+    #[serde(rename = "phone")]
+    Phone { p: display::Phone },
+    /// Type text (phone keyboards, which give characters rather than keys).
+    #[serde(rename = "txt")]
+    Text { s: String },
     /// Resend the whole screen.
     #[serde(rename = "r")]
     Refresh,
@@ -449,9 +571,9 @@ fn text(v: serde_json::Value) -> Message {
     Message::Text(v.to_string().into())
 }
 
-async fn session(sock: WebSocket, app: Arc<App>) {
+async fn session(sock: WebSocket, app: Arc<App>, via: &'static str) {
     let id = app.next_id.fetch_add(1, Ordering::Relaxed);
-    eprintln!("client {id} connected");
+    eprintln!("client {id} connected{via}");
     let (mut sink, mut stream) = sock.split();
     // Frames (capture, video, pongs) / control messages / audio, so one kind cannot starve another.
     let (frame_tx, mut frame_rx) = mpsc::channel::<Message>(64);
@@ -461,6 +583,8 @@ async fn session(sock: WebSocket, app: Arc<App>) {
     let _ = misc_tx.try_send(text(json!({ "t": "hist", "list": app.history.snapshot(), "interval": stats::INTERVAL.as_millis() as u64 })));
     let _ = misc_tx.try_send(text(json!({ "t": "features", "clipboard": app.clipboard.is_some() })));
     app.join(id, misc_tx.clone());
+    app.control_moved(id);
+    let _ = misc_tx.try_send(text(json!({ "t": "phone", "p": app.display.phone() })));
     app.capture.send(capture::Cmd::Join { id, out: frame_tx.clone() });
     {
         let a = app.clone();
@@ -526,7 +650,16 @@ async fn session(sock: WebSocket, app: Arc<App>) {
             ClientMsg::Ping { i } => {
                 let _ = frame_tx.try_send(text(json!({ "t": "P", "i": i })));
             }
-            ClientMsg::Take => app.take_control(id),
+            ClientMsg::Take => {
+                app.take_control(id);
+                app.control_moved(id);
+            }
+            ClientMsg::Pause { on } => cap(capture::Cmd::Pause(id, on)),
+            ClientMsg::Saver { on } => cap(capture::Cmd::Saver(id, on)),
+            ClientMsg::ClipGet => {
+                let t = app.clipboard.as_ref().and_then(|c| c.current());
+                let _ = misc_tx.try_send(text(json!({ "t": "clipget", "text": t.as_deref() })));
+            }
             ClientMsg::Audio { on, opus } => {
                 if let Some(h) = audio.take() {
                     h.abort(); // drops ffmpeg, which kills it
@@ -552,6 +685,20 @@ async fn session(sock: WebSocket, app: Arc<App>) {
             }
             ClientMsg::Key { c, d } if c > 0 && c <= 247 => input.key((c + 8) as u8, d), // X keycode = evdev + 8
             ClientMsg::ReleaseAll => input.release_all(),
+            ClientMsg::Phone { p } => {
+                if let Err(e) = app.set_phone(id, p).await {
+                    let _ = misc_tx.try_send(text(json!({ "t": "notice", "level": "error", "msg": format!("Phone mode: {e:#}") })));
+                }
+            }
+            ClientMsg::Text { s } => {
+                // Typing may change the keyboard map briefly, so it runs off the async threads;
+                // waiting for it keeps the order with the keys that follow.
+                let a = app.clone();
+                let s: String = s.chars().take(10_000).collect();
+                if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a.input.type_text(&s)).await {
+                    eprintln!("typing failed: {e:#}");
+                }
+            }
             ClientMsg::Clip { text } => {
                 // Wait until the desktop has it, so a paste key that follows gets the new text.
                 if let Some(cb) = &app.clipboard
@@ -604,6 +751,7 @@ async fn session(sock: WebSocket, app: Arc<App>) {
     }
     app.capture.send(capture::Cmd::Leave(id));
     let last = app.leave(id);
+    app.phone_owner_left(id);
     drop(misc_tx);
     let _ = closing_tx.send(());
     let abort = writer.abort_handle();

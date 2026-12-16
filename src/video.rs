@@ -57,12 +57,15 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    pub fn start(w: usize, h: usize, fps: u32, out: Sender<Message>) -> Result<Self> {
+    /// `half`: encode at half width and height (data saver); the browser scales it back up.
+    pub fn start(w: usize, h: usize, fps: u32, half: bool, out: Sender<Message>) -> Result<Self> {
         let codec = codec()?;
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgr0"])
             .args(["-s", &format!("{w}x{h}"), "-r", &fps.to_string(), "-i", "pipe:0", "-fps_mode", "passthrough"]);
-        if w % 2 == 1 || h % 2 == 1 {
+        if half {
+            cmd.args(["-vf", "scale=trunc(iw/4)*2:trunc(ih/4)*2:flags=area"]);
+        } else if w % 2 == 1 || h % 2 == 1 {
             cmd.args(["-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0"]);
         }
         cmd.args(codec)

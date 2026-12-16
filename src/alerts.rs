@@ -1,0 +1,410 @@
+//! Phone alerts while nobody is watching, sent through ntfy.
+//!
+//! By default they go to the same ntfy server and topic as Spark Deck (`~/.spark-deck/config.json`),
+//! so they arrive where Spark Deck's notifications do. Spark Deck already reports a hot GPU and
+//! finished GPU jobs; these add:
+//! - memory almost full (the Spark's GPU shares it, so this is the "out of memory soon" warning),
+//! - a process you chose ending, and whether the kernel killed it for memory,
+//! - any program the kernel kills because memory ran out,
+//! - the Spark back online after a reboot (`spark-monitor --notify-boot`, from a boot-time unit),
+//! - a hot GPU, only when Spark Deck's own GPU alerts are off.
+
+use std::{
+    path::PathBuf,
+    sync::Mutex,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::{io::AsyncWriteExt, process::Command};
+
+const CHECK_EVERY: Duration = Duration::from_secs(5);
+const MEM_ALERT: f64 = 93.0;
+const MEM_REARM: f64 = 85.0;
+const GPU_ALERT: f64 = 85.0;
+const GPU_REARM: f64 = 78.0;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Ntfy {
+    pub server: String,
+    pub topic: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Watch {
+    pub pid: u32,
+    pub name: String,
+    /// Process start time (clock ticks after boot), so a reused PID is not mistaken for it.
+    pub start: u64,
+    /// When watching began (Unix ms).
+    pub since: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Config {
+    pub memory: bool,
+    pub oom: bool,
+    pub boot: bool,
+    pub gpu_hot: bool,
+    pub watch: Vec<Watch>,
+    /// Own ntfy target; None = Spark Deck's.
+    pub ntfy: Option<Ntfy>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self { memory: true, oom: true, boot: true, gpu_hot: true, watch: Vec::new(), ntfy: None }
+    }
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into())
+}
+
+fn config_path() -> PathBuf {
+    home().join(".config/spark-monitor/alerts.json")
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Spark Deck's ntfy settings, and whether its own GPU alerts are on.
+fn spark_deck() -> Option<(Ntfy, bool)> {
+    let text = std::fs::read(home().join(".spark-deck/config.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&text).ok()?;
+    let n = &v["ntfy"];
+    let ntfy = Ntfy { server: n["server"].as_str()?.trim_end_matches('/').into(), topic: n["topic"].as_str()?.into() };
+    Some((ntfy, n["gpuAlerts"].as_bool() != Some(false)))
+}
+
+/// Where alerts go: (target, "spark-deck" | "own").
+fn target(cfg: &Config) -> Option<(Ntfy, &'static str)> {
+    match &cfg.ntfy {
+        Some(n) => Some((n.clone(), "own")),
+        None => spark_deck().map(|(n, _)| (n, "spark-deck")),
+    }
+}
+
+/// Post one notification (ntfy's JSON publishing). curl handles https for us.
+pub async fn push(n: &Ntfy, title: &str, message: &str, priority: u8, tags: &[&str], click: Option<&str>) -> Result<()> {
+    let mut body = json!({ "topic": n.topic, "title": title, "message": message, "priority": priority, "tags": tags });
+    if let Some(c) = click {
+        body["click"] = json!(c);
+    }
+    let mut child = Command::new("curl")
+        .args(["-fsS", "-m", "10", "-o", "/dev/null", "-H", "Content-Type: application/json", "--data-binary", "@-", &n.server])
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("cannot run curl")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(body.to_string().as_bytes()).await?;
+    }
+    let out = child.wait_with_output().await?;
+    if !out.status.success() {
+        bail!("ntfy: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+/// (name, start time) of a running process.
+pub fn proc_info(pid: u32) -> Option<(String, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (l, r) = (stat.find('(')?, stat.rfind(')')?);
+    let name = stat[l + 1..r].to_string();
+    // Fields after the name start at field 3; starttime is field 22.
+    let start = stat[r + 2..].split_whitespace().nth(19)?.parse().ok()?;
+    Some((name, start))
+}
+
+fn mem_used_pct() -> Option<(f64, f64, f64)> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = |key: &str| -> Option<f64> {
+        text.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse().ok()
+    };
+    let (total, avail) = (kb("MemTotal:")?, kb("MemAvailable:")?);
+    let used = total - avail;
+    Some((100.0 * used / total, used * 1024.0, total * 1024.0))
+}
+
+/// The process using the most memory: (name, bytes).
+fn biggest_process() -> Option<(String, f64)> {
+    let page = 4096.0_f64.max(unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as f64);
+    std::fs::read_dir("/proc")
+        .ok()?
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter_map(|pid| {
+            let rss: f64 = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?.split_whitespace().nth(1)?.parse().ok()?;
+            Some((proc_info(pid)?.0, rss * page))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+fn gb(b: f64) -> String {
+    format!("{:.1} GB", b / 1e9)
+}
+
+fn duration(ms: u64) -> String {
+    if ms < 60_000 {
+        return format!("{} s", ms / 1000);
+    }
+    let m = ms / 60_000;
+    if m >= 60 { format!("{} h {} min", m / 60, m % 60) } else { format!("{m} min") }
+}
+
+/// Processes the kernel's OOM killer ended between two Unix times: (pid, name, memory bytes).
+async fn oom_kills(from: u64, to: u64) -> Vec<(u32, String, f64)> {
+    let (since, until) = (format!("@{from}"), format!("@{to}"));
+    let out = Command::new("journalctl").args(["-k", "-o", "cat", "--no-pager", "--since", &since, "--until", &until]).output();
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(10), out).await else { return Vec::new() };
+    String::from_utf8_lossy(&out.stdout).lines().filter_map(parse_oom).collect()
+}
+
+/// "Out of memory: Killed process 100446 (MainThread) total-vm:…kB, anon-rss:117661408kB, …"
+fn parse_oom(line: &str) -> Option<(u32, String, f64)> {
+    let rest = &line[line.find("Killed process ")? + 15..];
+    let (pid, rest) = rest.split_once(" (")?;
+    let (name, rest) = rest.split_once(") ")?;
+    let rss = rest.split("anon-rss:").nth(1).and_then(|r| r.split("kB").next()?.parse::<f64>().ok()).unwrap_or(0.0);
+    Some((pid.parse().ok()?, name.to_string(), rss * 1024.0))
+}
+
+/// Did the kernel's OOM killer end this PID in the last few minutes?
+async fn killed_for_memory(pid: u32) -> bool {
+    let Ok(out) = Command::new("journalctl").args(["-k", "-o", "cat", "--no-pager", "--since", "-10min"]).output().await else {
+        return false;
+    };
+    let needle = format!("Killed process {pid} ");
+    String::from_utf8_lossy(&out.stdout).contains(&needle)
+}
+
+async fn gpu_temp() -> Option<f64> {
+    let out = Command::new("nvidia-smi")
+        .args(["--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"])
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(5), out).await.ok()?.ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().next()?.trim().parse().ok()
+}
+
+pub struct Alerts {
+    cfg: Mutex<Config>,
+}
+
+impl Alerts {
+    pub fn load() -> Self {
+        let cfg = std::fs::read(config_path()).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default();
+        Self { cfg: Mutex::new(cfg) }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Config> {
+        self.cfg.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn save(cfg: &Config) {
+        let p = config_path();
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(text) = serde_json::to_vec_pretty(cfg) {
+            let tmp = p.with_extension("tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(tmp, p);
+            }
+        }
+    }
+
+    /// Settings and where alerts go, for the browser (the topic stays on the Spark).
+    pub fn view(&self) -> serde_json::Value {
+        let cfg = self.lock().clone();
+        let deck = spark_deck();
+        let to = target(&cfg);
+        json!({
+            "memory": cfg.memory, "oom": cfg.oom, "boot": cfg.boot, "gpuHot": cfg.gpu_hot,
+            "watch": cfg.watch,
+            "via": to.as_ref().map(|t| t.1),
+            "server": to.as_ref().map(|t| t.0.server.clone()),
+            "sparkDeckGpu": deck.as_ref().is_some_and(|d| d.1),
+        })
+    }
+
+    pub fn update(&self, memory: Option<bool>, oom: Option<bool>, boot: Option<bool>, gpu_hot: Option<bool>) {
+        let mut cfg = self.lock();
+        if let Some(v) = memory {
+            cfg.memory = v;
+        }
+        if let Some(v) = oom {
+            cfg.oom = v;
+        }
+        if let Some(v) = boot {
+            cfg.boot = v;
+        }
+        if let Some(v) = gpu_hot {
+            cfg.gpu_hot = v;
+        }
+        Self::save(&cfg);
+    }
+
+    pub fn watch(&self, pid: u32) -> Result<Watch> {
+        let (name, start) = proc_info(pid).context("no such process")?;
+        let w = Watch { pid, name, start, since: now_ms() };
+        let mut cfg = self.lock();
+        cfg.watch.retain(|x| x.pid != pid);
+        cfg.watch.push(w.clone());
+        Self::save(&cfg);
+        Ok(w)
+    }
+
+    pub fn unwatch(&self, pid: u32) {
+        let mut cfg = self.lock();
+        cfg.watch.retain(|x| x.pid != pid);
+        Self::save(&cfg);
+    }
+
+    /// Send one alert; tapping it opens spark-monitor (`port`) when it is on the tailnet.
+    pub async fn send(&self, title: &str, message: &str, priority: u8, tags: &[&str], port: Option<u16>) -> Result<()> {
+        let to = target(&self.lock().clone());
+        let (n, _) = to.context("no ntfy server: turn on notifications in Spark Deck")?;
+        let click = match port {
+            Some(p) => crate::tailnet::url(p).await,
+            None => None,
+        };
+        push(&n, title, message, priority, tags, click.as_deref()).await
+    }
+
+    /// Check memory, watched processes and (if needed) GPU temperature, forever.
+    pub async fn run(self: std::sync::Arc<Self>, port: u16) {
+        let (mut mem_high, mut mem_alerted) = (0u32, false);
+        let (mut gpu_high, mut gpu_alerted, mut gpu_check) = (0u32, false, 0u32);
+        let mut oom_since = now_ms() / 1000;
+        let mut told: std::collections::VecDeque<u32> = Default::default();   // already reported by "watch"
+        let mut tick = tokio::time::interval(CHECK_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let cfg = self.lock().clone();
+            if target(&cfg).is_none() {
+                continue;
+            }
+            let click = Some(port);
+
+            if cfg.memory
+                && let Some((pct, used, total)) = mem_used_pct()
+            {
+                mem_high = if pct >= MEM_ALERT { mem_high + 1 } else { 0 };
+                if mem_high >= 3 && !mem_alerted {
+                    mem_alerted = true;
+                    let top = biggest_process().map_or(String::new(), |(n, b)| format!(" Biggest: {n} ({}).", gb(b)));
+                    let msg = format!("{pct:.0}% used ({} of {}).{top} Programs may be killed soon.", gb(used), gb(total));
+                    self.report(self.send("Spark memory almost full", &msg, 4, &["warning"], click).await);
+                } else if pct < MEM_REARM {
+                    mem_alerted = false;
+                }
+            }
+
+            for w in &cfg.watch {
+                if proc_info(w.pid).is_some_and(|(_, start)| start == w.start) {
+                    continue;
+                }
+                self.unwatch(w.pid);
+                told.push_back(w.pid);
+                if told.len() > 32 {
+                    told.pop_front();
+                }
+                let ran = duration(now_ms().saturating_sub(w.since));
+                let (title, msg, prio, tag) = if killed_for_memory(w.pid).await {
+                    (format!("{} was killed", w.name), format!("Out of memory (PID {}, watched for {ran}).", w.pid), 4, "skull")
+                } else {
+                    (format!("{} ended", w.name), format!("PID {} has exited (watched for {ran}).", w.pid), 3, "checkered_flag")
+                };
+                self.report(self.send(&title, &msg, prio, &[tag], click).await);
+            }
+
+            // Anything else the kernel killed for memory (the one Spark Deck cannot see coming).
+            if cfg.oom {
+                let to = now_ms() / 1000;
+                if to > oom_since {
+                    for (pid, name, rss) in oom_kills(oom_since, to).await {
+                        if told.contains(&pid) || cfg.watch.iter().any(|w| w.pid == pid) {
+                            continue;
+                        }
+                        let msg = format!("The Spark ran out of memory and stopped {name} (PID {pid}, using {}).", gb(rss));
+                        self.report(self.send(&format!("{name} was killed: out of memory"), &msg, 4, &["skull"], click).await);
+                    }
+                    oom_since = to;
+                }
+            }
+
+            // Spark Deck already sends this one when its GPU alerts are on.
+            let deck_gpu = spark_deck().is_some_and(|d| d.1);
+            gpu_check += 1;
+            if cfg.gpu_hot && !deck_gpu && gpu_check % 3 == 0
+                && let Some(t) = gpu_temp().await
+            {
+                gpu_high = if t >= GPU_ALERT { gpu_high + 1 } else { 0 };
+                if gpu_high >= 2 && !gpu_alerted {
+                    gpu_alerted = true;
+                    self.report(self.send(&format!("GPU is hot: {t:.0}°C"), "It has stayed above 85°C for 30 seconds.", 4, &["fire"], click).await);
+                } else if t < GPU_REARM {
+                    gpu_alerted = false;
+                }
+            }
+        }
+    }
+
+    fn report(&self, r: Result<()>) {
+        if let Err(e) = r {
+            eprintln!("alert not sent: {e:#}");
+        }
+    }
+}
+
+/// `spark-monitor --notify-boot`: run once at boot (spark-monitor-boot.service). Tells the
+/// phone the Spark is back, retrying until the network and the ntfy server are up.
+pub async fn notify_boot(port: u16) -> Result<()> {
+    let alerts = Alerts::load();
+    if !alerts.lock().boot {
+        return Ok(());
+    }
+    let up: f64 = std::fs::read_to_string("/proc/uptime")?.split_whitespace().next().context("uptime")?.parse()?;
+    if up > 15.0 * 60.0 {
+        return Ok(()); // a restart of the unit, not a boot
+    }
+    let autologin = std::fs::read_to_string("/etc/gdm3/custom.conf").is_ok_and(|t| {
+        t.lines().any(|l| {
+            let l = l.trim().replace(' ', "").to_ascii_lowercase();
+            l == "automaticloginenable=true"
+        })
+    });
+    let msg = if autologin {
+        "The desktop logs in by itself; spark-monitor is ready in a minute."
+    } else {
+        "It is waiting at the login screen: log in at the Spark (automatic login is off) before spark-monitor can show the desktop. Spark Deck works already."
+    };
+    let mut last = None;
+    for _ in 0..30 {
+        match alerts.send("Spark is back online", msg, 3, &["electric_plug"], autologin.then_some(port)).await {
+            Ok(()) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("not sent")))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reads_own_process() {
+        let (name, start) = super::proc_info(std::process::id()).unwrap();
+        assert!(!name.is_empty() && start > 0);
+        assert_eq!(super::duration(125 * 60_000), "2 h 5 min");
+        let l = "Out of memory: Killed process 100446 (MainThread) total-vm:151541944kB, anon-rss:117661408kB, file-rss:2712kB, UID:1000";
+        assert_eq!(super::parse_oom(l), Some((100446, "MainThread".into(), 117661408.0 * 1024.0)));
+    }
+}

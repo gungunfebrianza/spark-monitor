@@ -43,29 +43,39 @@ pub struct Clipboard {
     tx: mpsc::Sender<Req>,
     waker: Arc<sys::Waker>,
     updates: broadcast::Sender<Arc<str>>,
+    /// The newest clipboard text, from either side.
+    latest: Latest,
 }
+
+type Latest = Arc<std::sync::Mutex<Option<Arc<str>>>>;
 
 impl Clipboard {
     pub fn start() -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let waker = Arc::new(sys::Waker::new()?);
         let (updates, _) = broadcast::channel(4);
-        let (w, u) = (waker.clone(), updates.clone());
+        let latest = Latest::default();
+        let (w, u, l) = (waker.clone(), updates.clone(), latest.clone());
         std::thread::Builder::new().name("clipboard".into()).spawn(move || {
             loop {
-                match run(&rx, &w, &u) {
+                match run(&rx, &w, &u, &l) {
                     Ok(()) => return,
                     Err(e) => eprintln!("clipboard: {e:#} (retrying in 5s)"),
                 }
                 std::thread::sleep(Duration::from_secs(5));
             }
         })?;
-        Ok(Self { tx, waker, updates })
+        Ok(Self { tx, waker, updates, latest })
     }
 
     /// Text copied on the remote desktop.
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<str>> {
         self.updates.subscribe()
+    }
+
+    /// The current clipboard text, if known.
+    pub fn current(&self) -> Option<Arc<str>> {
+        self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Put text on the remote clipboard; resolves once it is there (or after a timeout).
@@ -94,7 +104,7 @@ struct Fetch {
     started: Instant,
 }
 
-fn run(rx: &Receiver<Req>, waker: &sys::Waker, updates: &broadcast::Sender<Arc<str>>) -> Result<()> {
+fn run(rx: &Receiver<Req>, waker: &sys::Waker, updates: &broadcast::Sender<Arc<str>>, latest: &Latest) -> Result<()> {
     let (conn, screen) = x11rb::connect(None).context("cannot connect to X display")?;
     let root = conn.setup().roots[screen].root;
     let intern = |name: &str| -> Result<Atom> { Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom) };
@@ -135,6 +145,7 @@ fn run(rx: &Receiver<Req>, waker: &sys::Waker, updates: &broadcast::Sender<Arc<s
                 Ok(Req::Set(text, done)) => {
                     let mut bytes = text.into_bytes();
                     bytes.truncate(MAX_CLIP);
+                    *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(String::from_utf8_lossy(&bytes).into());
                     last_sent = Some(bytes.clone());
                     ours = Some(bytes);
                     conn.set_selection_owner(win, a.clipboard, x11rb::CURRENT_TIME)?;
@@ -172,7 +183,7 @@ fn run(rx: &Receiver<Req>, waker: &sys::Waker, updates: &broadcast::Sender<Arc<s
                     } else {
                         let data = reply.value;
                         fetch = None;
-                        deliver(data, &mut last_sent, updates);
+                        deliver(data, &mut last_sent, updates, latest);
                     }
                 }
                 Event::PropertyNotify(e) if e.window == win && e.atom == a.prop && e.state == Property::NEW_VALUE => {
@@ -181,7 +192,7 @@ fn run(rx: &Receiver<Req>, waker: &sys::Waker, updates: &broadcast::Sender<Arc<s
                     if reply.value.is_empty() {
                         let data = std::mem::take(buf);
                         fetch = None;
-                        deliver(data, &mut last_sent, updates);
+                        deliver(data, &mut last_sent, updates, latest);
                     } else if buf.len() + reply.value.len() > MAX_CLIP {
                         fetch = None; // too big; give up (the sender stops when we stop reading)
                     } else {
@@ -228,11 +239,12 @@ fn run(rx: &Receiver<Req>, waker: &sys::Waker, updates: &broadcast::Sender<Arc<s
     }
 }
 
-fn deliver(data: Vec<u8>, last_sent: &mut Option<Vec<u8>>, updates: &broadcast::Sender<Arc<str>>) {
+fn deliver(data: Vec<u8>, last_sent: &mut Option<Vec<u8>>, updates: &broadcast::Sender<Arc<str>>, latest: &Latest) {
     if data.is_empty() || data.len() > MAX_CLIP || last_sent.as_ref() == Some(&data) {
         return;
     }
     let text: Arc<str> = String::from_utf8_lossy(&data).into();
+    *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.clone());
     *last_sent = Some(data);
     let _ = updates.send(text);
 }

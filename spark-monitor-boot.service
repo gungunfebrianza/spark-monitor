@@ -1,0 +1,12 @@
+[Unit]
+Description=Tell my phone the Spark is back online (spark-monitor)
+# Runs at boot, before anyone logs in (needs: loginctl enable-linger).
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/spark-monitor --notify-boot
+# It retries for about 5 minutes while the network and the ntfy server come up.
+TimeoutStartSec=6min
+
+[Install]
+WantedBy=default.target
