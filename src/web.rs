@@ -10,8 +10,9 @@ use std::{
 
 use anyhow::{Context, Result};
 use axum::{
+    Json,
     body::Body,
-    extract::{Query, State},
+    extract::{Path as UrlPath, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -23,7 +24,13 @@ use x11rb::{
     protocol::xproto::{ConnectionExt as _, ImageFormat},
 };
 
-use crate::App;
+use crate::{
+    App,
+    auth::{Ticket, Who},
+    grab::Grabber,
+    guard,
+    screenwatch::{self as watch, Region},
+};
 
 type Q = Query<HashMap<String, String>>;
 
@@ -83,10 +90,16 @@ pub async fn list_files(State(app): State<Arc<App>>, headers: HeaderMap, Query(q
 }
 
 pub async fn download(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
-    if !authorized(&app, &headers, &q).await {
+    // A download ticket lets another app (the phone's browser) fetch one file, without the key.
+    let ticketed = match q.get("ticket").map(|t| app.auth.redeem(t)) {
+        Some(Some(Ticket::Download(n))) if app.tailnet.allowed(&headers).await => Some(n),
+        Some(_) => return err(StatusCode::UNAUTHORIZED, "this download link has expired: start it again"),
+        None => None,
+    };
+    if ticketed.is_none() && !authorized(&app, &headers, &q).await {
         return err(StatusCode::UNAUTHORIZED, "bad token");
     }
-    let Some(name) = q.get("name").and_then(|n| safe_name(n)) else {
+    let Some(name) = ticketed.or_else(|| q.get("name").cloned()).and_then(|n| safe_name(&n)) else {
         return err(StatusCode::BAD_REQUEST, "bad file name");
     };
     let dir = downloads_dir();
@@ -481,8 +494,329 @@ pub async fn alerts_test(State(app): State<Arc<App>>, headers: HeaderMap, Query(
     if !authorized(&app, &headers, &q).await {
         return err(StatusCode::UNAUTHORIZED, "bad token");
     }
-    match app.alerts.send("spark-monitor test", "Alerts from the Spark reach this phone.", 3, &["bell"], Some(app.port)).await {
+    let buttons = vec![crate::alerts::Button::Open, crate::alerts::Button::Do("Try a button", "ping".into())];
+    match app.alerts.send_with("spark-monitor test", "Alerts from the Spark reach this phone.", 3, &["bell"], Some(app.port), buttons).await {
         Ok(()) => axum::Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => err(StatusCode::BAD_GATEWAY, format!("{e:#}")),
     }
+}
+
+// ---------- sign-in: device keys, tickets ----------
+
+fn given(headers: &HeaderMap) -> Option<&str> {
+    headers.get("x-token").and_then(|v| v.to_str().ok())
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+pub struct SessionReq {
+    ticket: Option<String>,
+    /// What the page calls this device ("Android phone"), if the tailnet has no name for it.
+    name: Option<String>,
+}
+
+/// Trade the master token (or a login ticket) for a key of this device's own. The page keeps
+/// only the key, so the master token does not sit in every browser.
+pub async fn session_new(State(app): State<Arc<App>>, headers: HeaderMap, body: Option<Json<SessionReq>>) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let ok = match &req.ticket {
+        Some(t) => matches!(app.auth.redeem(t), Some(Ticket::Login)) && app.tailnet.allowed(&headers).await,
+        None => matches!(app.who(&headers, given(&headers)).await, Some(Who::Master)),
+    };
+    if !ok {
+        if req.ticket.is_some() {
+            let _guard = app.fail_lock.lock().await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        return err(StatusCode::UNAUTHORIZED, "this link has expired: open the desktop again from Spark Deck, or use the link from spark-monitor --print-url");
+    }
+    let peer = app.peer(&headers).await;
+    let name = match (&peer, req.name) {
+        (Some(p), _) => p.name.clone(),
+        (None, Some(n)) if !n.trim().is_empty() => n.trim().to_string(),
+        _ => "browser".to_string(),
+    };
+    let (key, id) = app.auth.new_key(&name);
+    Json(json!({ "key": key, "id": id, "name": name })).into_response()
+}
+
+/// "Forget this device": the key it signed in with stops working.
+pub async fn session_end(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    match app.who(&headers, given(&headers)).await {
+        Some(Who::Device { id, .. }) => {
+            app.auth.revoke(&id);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Some(Who::Master) => StatusCode::NO_CONTENT.into_response(),
+        None => err(StatusCode::UNAUTHORIZED, "bad token"),
+    }
+}
+
+/// Signed-in devices and who is viewing now.
+pub async fn devices(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    Json(json!({ "keys": app.auth.keys(), "viewers": app.viewers(), "keyDays": 30 })).into_response()
+}
+
+pub async fn device_revoke(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, UrlPath(id): UrlPath<String>) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    app.kick_key(&id);
+    if app.auth.revoke(&id) { StatusCode::NO_CONTENT.into_response() } else { err(StatusCode::NOT_FOUND, "no such device") }
+}
+
+pub async fn viewer_kick(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, UrlPath(id): UrlPath<u64>) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    if app.kick(id) { StatusCode::NO_CONTENT.into_response() } else { err(StatusCode::NOT_FOUND, "no such viewer") }
+}
+
+#[derive(serde::Deserialize)]
+pub struct TicketReq {
+    kind: String,
+    name: Option<String>,
+}
+
+/// A single-use ticket: "login" (30 s; Spark Deck's Desktop tab), "link" (10 min; the copied
+/// Tailscale link) or "download" (60 s; a file opened in the phone's browser).
+pub async fn ticket(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, Json(req): Json<TicketReq>) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    let (kind, ttl) = match req.kind.as_str() {
+        "login" => (Ticket::Login, 30),
+        // "Copy link": pasted into another device, so a little longer.
+        "link" => (Ticket::Login, 600),
+        "download" => match req.name.as_deref().and_then(safe_name) {
+            Some(n) => (Ticket::Download(n), 60),
+            None => return err(StatusCode::BAD_REQUEST, "bad file name"),
+        },
+        _ => return err(StatusCode::BAD_REQUEST, "unknown ticket kind"),
+    };
+    Json(json!({ "ticket": app.auth.ticket(kind, std::time::Duration::from_secs(ttl)) })).into_response()
+}
+
+/// A button on a phone alert. The ticket is the permission; the request must still come from
+/// one of the owner's tailnet devices.
+pub async fn act(State(app): State<Arc<App>>, headers: HeaderMap, UrlPath(t): UrlPath<String>) -> Response {
+    let what = match app.auth.redeem(&t) {
+        Some(Ticket::Action(a)) if app.tailnet.allowed(&headers).await => a,
+        _ => {
+            let _guard = app.fail_lock.lock().await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            return err(StatusCode::UNAUTHORIZED, "this button has expired or was used already");
+        }
+    };
+    let mut parts = what.splitn(3, ':');
+    let msg = match (parts.next(), parts.next(), parts.next()) {
+        (Some("stop"), Some(pid), Some(start)) => {
+            let (Ok(pid), Ok(start)) = (pid.parse(), start.parse()) else { return err(StatusCode::BAD_REQUEST, "bad action") };
+            match tokio::task::spawn_blocking(move || guard::stop_process(pid, start)).await {
+                Ok(Ok(name)) => {
+                    let a = app.alerts.clone();
+                    let _ = a.send(&format!("Stopped {name}"), "It was asked to quit; it is ended for good in 8 seconds if it doesn't.", 3, &["white_check_mark"], None).await;
+                    format!("stopped {name}")
+                }
+                Ok(Err(e)) => {
+                    let _ = app.alerts.send("Not stopped", &format!("{e:#}"), 3, &["information_source"], None).await;
+                    format!("{e:#}")
+                }
+                Err(_) => "failed".into(),
+            }
+        }
+        (Some("ping"), None, None) => {
+            let _ = app.alerts.send("Buttons work", "The Spark got your tap.", 3, &["white_check_mark"], None).await;
+            "pong".into()
+        }
+        (Some("snooze"), Some(kind), None) => {
+            app.alerts.snooze(kind, std::time::Duration::from_secs(3600));
+            format!("{kind} alerts quiet for an hour")
+        }
+        (Some("kick"), Some(name), None) => {
+            let ids: Vec<u64> = app.clients().map.iter().filter(|(_, c)| c.name == name).map(|(id, _)| *id).collect();
+            let n = ids.len();
+            ids.into_iter().for_each(|id| {
+                app.kick(id);
+            });
+            format!("{n} disconnected")
+        }
+        _ => return err(StatusCode::BAD_REQUEST, "unknown action"),
+    };
+    Json(json!({ "ok": true, "msg": msg })).into_response()
+}
+
+// ---------- the Spark: lock, memory guard, replay ----------
+
+pub async fn settings_get(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    let s = app.guard.settings();
+    let (locked, (cap, used)) = tokio::task::spawn_blocking(|| (guard::locked(), guard::memory_guard_state())).await.unwrap_or_default();
+    let frames = watch::replay_frames();
+    Json(json!({
+        "settings": s,
+        "locked": locked,
+        "guard": { "capBytes": cap, "usedBytes": used, "suggestedGb": guard::cap_gb(&guard::Settings { guard_gb: 0, ..s.clone() }) },
+        "replay": { "frames": frames.len(), "from": frames.first(), "to": frames.last() },
+    }))
+    .into_response()
+}
+
+pub async fn settings_put(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, Json(mut s): Json<guard::Settings>) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    s.lock_after_min = s.lock_after_min.clamp(1, 120);
+    s.replay_hours = s.replay_hours.clamp(1, 48);
+    if s.guard_gb > 0 {
+        s.guard_gb = s.guard_gb.clamp(8, 4096);
+    }
+    let old = app.guard.settings();
+    if old.memory_guard != s.memory_guard || old.guard_gb != s.guard_gb {
+        let g = s.clone();
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || guard::apply_memory_guard(&g)).await {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("memory guard: {e:#}"));
+        }
+    }
+    if !s.replay {
+        tokio::task::spawn_blocking(|| watch::prune_replay(0));
+    }
+    app.guard.save(s);
+    settings_get(State(app), headers, Query(q)).await
+}
+
+#[derive(serde::Deserialize)]
+pub struct LockReq {
+    lock: bool,
+}
+
+pub async fn lock_post(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, Json(r): Json<LockReq>) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    let res = tokio::task::spawn_blocking(move || if r.lock { guard::lock() } else { guard::unlock() }).await;
+    match res {
+        Ok(Ok(())) => {
+            let locked = tokio::task::spawn_blocking(guard::locked).await.unwrap_or(false);
+            app.broadcast(json!({ "t": "lock", "locked": locked }));
+            Json(json!({ "locked": locked })).into_response()
+        }
+        Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+pub async fn watch_list(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    Json(json!({ "list": app.watcher.list() })).into_response()
+}
+
+pub async fn watch_add(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, Json(r): Json<Region>) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    if r.w < 4 || r.h < 4 {
+        return err(StatusCode::BAD_REQUEST, "mark a bigger area");
+    }
+    Json(app.watcher.add(r)).into_response()
+}
+
+pub async fn watch_remove(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, UrlPath(id): UrlPath<String>) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    app.watcher.remove(&id);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+pub async fn replay_list(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    Json(json!({ "frames": watch::replay_frames() })).into_response()
+}
+
+pub async fn replay_frame(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, UrlPath(t): UrlPath<u64>) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    match tokio::fs::read(watch::replay_dir().join(format!("{t}.jpg"))).await {
+        Ok(b) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "private, max-age=86400")], b).into_response(),
+        Err(_) => err(StatusCode::NOT_FOUND, "no such frame"),
+    }
+}
+
+pub async fn replay_clear(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    let _ = tokio::task::spawn_blocking(|| watch::prune_replay(0)).await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn snaps_dir() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into()).join(".cache/spark-monitor/snaps")
+}
+
+/// A screenshot saved on the Spark, for "Ask Claude about this screen": Spark Deck hands the
+/// file to Claude. The last 20 are kept.
+pub async fn snap(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    let r = tokio::task::spawn_blocking(|| -> Result<PathBuf> {
+        let png = Grabber::new()?.grab(None)?.png()?;
+        let dir = snaps_dir();
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("screen-{}.png", crate::alerts::now_ms()));
+        std::fs::write(&path, png)?;
+        let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)?.flatten().map(|e| e.path()).collect();
+        old.sort();
+        for p in old.iter().rev().skip(20) {
+            let _ = std::fs::remove_file(p);
+        }
+        Ok(path)
+    })
+    .await;
+    match r {
+        Ok(Ok(p)) => Json(json!({ "path": p })).into_response(),
+        Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// A small picture of the desktop (Spark Deck's widget). `?w=` width, 120 to 960.
+pub async fn thumb(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    let w = q.get("w").and_then(|w| w.parse::<usize>().ok()).unwrap_or(480).clamp(120, 960);
+    let r = tokio::task::spawn_blocking(move || Grabber::new()?.grab(None)?.shrink(w).jpeg(70)).await;
+    match r {
+        Ok(Ok(jpg)) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-store")], jpg).into_response(),
+        Ok(Err(e)) => err(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+pub async fn phone_screen_get(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    Json(json!({ "running": app.phone_screen.running().await, "width": crate::phone::WIDTH, "height": crate::phone::HEIGHT })).into_response()
+}
+
+pub async fn phone_screen_stop(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    app.phone_screen.stop().await;
+    StatusCode::NO_CONTENT.into_response()
 }

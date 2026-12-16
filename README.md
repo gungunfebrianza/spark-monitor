@@ -39,12 +39,18 @@ over an SSH tunnel at home, or over Tailscale from anywhere, including your phon
 | 📁 **Files** | Drop files on the window to upload them. Download from `~/Downloads`. |
 | 📈 **Monitor** | CPU, GPU, memory, temperatures, power, network and disk graphs, plus top processes and overheating warnings. |
 | 🖥️ **Resolution** | Switch modes or match your window. The original mode comes back when everyone leaves. |
-| 👥 **Several viewers** | The newest viewer gets control. Others can watch and take control with one click. |
+| 👥 **Several viewers** | The newest viewer gets control, unless someone is busy at it: then the newcomer watches. Hand control to another viewer, or disconnect one. |
+| 🔐 **A key per device** | Each browser or phone signs in with a key of its own (unused for 30 days: signed out). Spark Deck and phone alerts carry one-time tickets, never the token. `--rotate-token` starts over. |
+| 🔒 **Lock when you leave** | Nothing locks while you're viewing. A few minutes after the last viewer leaves, the Spark locks; unlock it from your phone with one tap. |
+| 👀 **Tell me when…** | Mark an area of the screen: your phone is told when it stops changing (a training run, a download) or when it changes. |
+| ⏪ **Replay** | A small picture every 10 s when the screen changes, kept for a few hours: see what happened while nobody was looking. |
+| 🛡️ **Memory guard** | A cap on everything you start (apps, terminals, Claude), so a runaway program is stopped instead of the whole Spark freezing. |
+| 📱 **Phone screen** | A second, portrait desktop just for the phone, with an app launcher and window switcher. The real monitor stays as it is. |
 | 🌍 **From anywhere** | `./tailscale.sh` publishes it at `https://<machine>.<tailnet>.ts.net:7070` with a real certificate. Only your tailnet can reach it, and only your own Tailscale account gets in. |
 | 📱 **Phone-ready** | A phone layout with tabs at the bottom, trackpad or tap mode, on-screen mouse buttons, a magnifier, pinch and double-tap zoom, a phone keyboard that types any character, and your own shortcut buttons. |
 | 🔄 **Phone mode** | Turns the Spark's desktop upright and enlarges it, so apps fit a phone screen. Everything is put back when you're done. |
 | 🪶 **Data saver** | Half resolution at up to 12 fps: about 4–6× less data on mobile data. The picture pauses while the app is in the background. |
-| 🔔 **Phone alerts** | Through Spark Deck's notifications: memory almost full, a program killed for lack of memory, a process you picked has ended, the Spark is back after a reboot. |
+| 🔔 **Phone alerts** | Through Spark Deck's notifications: memory almost full, a program killed for lack of memory, a process you picked has ended, a new device on the desktop, the Spark is back after a reboot. With buttons: *Stop it*, *Open desktop*, *Ignore 1 h*. |
 | 📲 **Installable** | Works as a PWA, and the server generates Mac and Windows launchers. |
 | 💤 **Free when idle** | With nobody connected, it uses 0% CPU and frees its frame buffers. |
 
@@ -57,6 +63,16 @@ over an SSH tunnel at home, or over Tailscale from anywhere, including your phon
 <p align="center">
   <img src="docs/panels.jpg" width="900" alt="The monitor panel, the files panel, the special-keys menu and the More menu side by side">
   <br><sub>Monitor panel · Files panel · Special-keys menu · More menu</sub>
+</p>
+
+<p align="center">
+  <img src="docs/spark.jpg" width="900" alt="The Spark tab: screen lock, who is viewing, signed-in devices, area watches, replay and memory guard">
+  <br><sub>The Spark tab: lock, viewers, devices, watches, replay, memory guard</sub>
+</p>
+
+<p align="center">
+  <img src="docs/phone-tools.jpg" width="900" alt="On a phone: the Spark tab, the Tell me when dialog, and the phone screen's app launcher">
+  <br><sub>On a phone: the Spark tab · “Tell me when…” · the phone screen's apps</sub>
 </p>
 
 <details>
@@ -143,7 +159,9 @@ devices on [Tailscale](https://tailscale.com) and run once on the Spark:
 ```
 
 It prints `https://<machine>.<tailnet>.ts.net:7070/#token=…`. Open that on any
-device where Tailscale is on. The More menu (⋯) can also copy this link.
+device where Tailscale is on: the page trades the token for a key of that
+device's own, and keeps only the key. *More › Copy link* copies a one-time
+sign-in link (good for 10 minutes) for your next device.
 
 - **Real certificate:** the page is https, so video mode, sound and the
   clipboard work just as they do through the SSH tunnel.
@@ -214,7 +232,28 @@ Spark's own monitor sees the change too.
 
 **Data saver** (*More*) sends half the resolution at up to 12 frames a second,
 about 4–6× less data. *Auto* turns it on when the phone says it's on mobile data
-or in data-saver mode. *More* also shows the data used this session.
+or in data-saver mode, and when the device reaches the Spark only through a
+Tailscale relay (slow). *More* also shows the data used this session.
+
+**Video by default.** On a phone with a quick connection (under 80 ms), the
+page switches to video mode once by itself: smoother and lighter. Pick a mode
+in *More › Picture* and it stays.
+
+**Sideways.** Hold the phone in landscape and the desktop fills the screen; ⋯
+in the corner brings the bar back. Zoom and position are remembered.
+
+**Phone screen** (*More › Phone screen*). A second desktop, 1080×1920 and upright,
+made for the phone: apps open full screen at twice the size, and the Spark's
+real monitor is never rotated (unlike phone mode). *Apps* starts any installed
+app and switches between or closes its windows. It runs only while used
+(a virtual screen with its own window manager), and stops after two idle hours
+or from the Spark tab. Browsers get a profile of their own there.
+
+**Inside Spark Deck.** The Desktop tab of [Spark Deck](#phone-alerts) shows this page with
+the app's help: copy and paste use the phone's clipboard, downloads open in
+the phone's browser, taps give a little vibration, and *More › Ask Claude about
+this screen* sends a screenshot to a project's chat. The page's Monitor tab
+becomes **Spark** there (the app has its own monitor).
 
 <details>
 <summary>Other ways in without the SSH tunnel</summary>
@@ -244,10 +283,54 @@ notifications. Turn them on and off at the bottom of the Monitor panel:
 | Back online | The Spark has rebooted (`spark-monitor-boot.service`). It reminds you to log in at the Spark when automatic login is off. |
 | GPU hot | Over 85 °C for 30 seconds. Only when Spark Deck's own GPU alerts are off, so you don't get two. |
 
-Tapping an alert opens spark-monitor. Settings live in
-`~/.config/spark-monitor/alerts.json`. *Send test* checks the path end to end.
+| New device | A device opens the desktop for the first time (the very first one excepted). |
+| Tell me when… | An area you marked stopped changing, or changed. |
+
+Tapping an alert opens the desktop, already signed in (a one-time ticket).
+Alerts have buttons: **Stop it** on *memory almost full* ends the biggest
+program (never part of the desktop, and only if it is still the same process),
+**Ignore 1 h** quiets that kind of alert, **Open desktop** opens it. A button
+works once and only from your own tailnet devices. Settings live in
+`~/.config/spark-monitor/alerts.json`. *Send test* checks the path end to end,
+with a *Try a button* button.
 The back-online alert runs before anyone logs in, so it needs
 `loginctl enable-linger $USER`.
+
+## The Spark tab
+
+Open it from the panel (next to Monitor and Files), or the Spark tab on a phone.
+
+- **Screen lock.** While anyone is viewing, GNOME never locks or blanks (a lock
+  mid-session froze the picture). A few minutes after the last viewer has left
+  (*Lock when everyone has left*), the Spark locks, so the shared monitor isn't
+  left open. Locked, every viewer sees **Unlock**: one tap, no password to type.
+- **Viewing now.** Who is connected and who has control. *Give control* hands
+  it over; *Disconnect* drops a device. A device that has used the mouse or
+  keyboard in the last 30 s keeps control when another one joins.
+- **Signed-in devices.** Each with its last use; *Forget* signs one out.
+- **Tell me when…** Drag over an area of the screen, then choose *stops
+  changing for N minutes* or *changes*. Checked every 5 s; the alert goes to
+  your phone and the watch ends. (No text recognition: it compares pictures.)
+- **Replay.** A 960-pixel-wide picture every 10 s when the screen changed, kept
+  for 1–24 hours in `~/.cache/spark-monitor/replay` (about 100 MB for 6 busy
+  hours). Never of the lock screen. *Open* to scrub through it.
+- **Memory guard.** A memory cap on systemd's `app.slice`, where every app,
+  terminal, Claude and Spark Deck runs; GNOME Shell and Xorg are outside it.
+  When the slice is full the kernel stops the biggest program at once, instead
+  of the whole Spark swapping until the desktop dies. Default: total memory
+  minus 17 GB. It is a systemd setting, so it also holds without spark-monitor.
+- **Phone screen.** Running or not; open or stop it.
+
+### After a reboot
+
+The Spark normally waits at the login screen after a reboot, and there is no
+desktop to show until someone types the password at the Spark.
+`./autologin.sh on` turns on automatic login and locks the screen straight
+after, so the monitor shows a lock screen and you unlock from your phone.
+It asks for your password once (it edits `/etc/gdm3/custom.conf`; a copy is
+kept). One catch: GNOME's keyring is unlocked by the login password, so an app
+that keeps passwords there may ask for it once after a reboot.
+`./autologin.sh off` puts the login screen back.
 
 ## Using it
 
@@ -257,7 +340,7 @@ The back-online alert runs before anyone logs in, so it needs
 | 🔈 | Turns desktop sound on or off. |
 | **Keys ▾** | Your shortcuts (editable), plus keys your own computer would catch: Super, Alt+Tab, Alt+F4, Ctrl+Alt+T, Super+L, PrtSc, F11, Esc, Ctrl+Alt+Del. |
 | 📈 / 📁 | Opens the Monitor or Files panel. |
-| **⋯** | Phone mode, data saver, resolution, clipboard buttons, lossless PNG screenshot, redraw, install as app, launchers. |
+| **⋯** | Phone mode, phone screen, *Tell me when…*, replay, data saver, resolution, clipboard buttons, lossless PNG screenshot, redraw, install as app, launchers. |
 | **Fit / 1:1** | Scales the screen to the window, or shows actual pixels. |
 | ⛶ **Fullscreen** | Hides the toolbar until you touch the top edge. Chrome and Edge also send shortcuts like Ctrl+W to the Linux box. |
 
@@ -276,7 +359,10 @@ character you get. On a Mac, **Cmd acts as Ctrl** (a More-menu option), so
 --token TOKEN      Access token (default: ~/.config/spark-monitor/token)
 --print-url        Print the URL with the token (and the Tailscale one, if
                    published) and exit
---notify-boot      Send the back-online phone alert, then exit (run at boot)
+--notify-boot      Send the back-online phone alert, then exit (run at boot);
+                   with --force, even when the Spark has been up a while
+--rotate-token     Make a new access token: every browser and phone signs
+                   in again (Spark Deck picks it up by itself)
 ```
 
 Set `SPARK_MONITOR_DEBUG=1` for per-second damage, grab, frame, bandwidth and
@@ -284,8 +370,15 @@ encode-time counters. Logs: `journalctl --user -u spark-monitor -f`.
 
 ## Safety
 
-- **Access:** every request needs the token, compared in constant time. Wrong
-  tokens are answered slowly, so there are at most about two guesses a second.
+- **Access:** every request needs the token or a device key, compared in
+  constant time. Wrong ones are answered slowly, so there are at most about
+  two guesses a second. Pages keep only their device key; tickets (sign-in,
+  download, alert buttons) work once and expire. Keys are in
+  `~/.config/spark-monitor/devices.json` (mode 600).
+- **Dead connections:** the server pings every 10 s and drops a viewer that
+  hasn't answered for 30 s, so a phone that lost its network doesn't hold
+  control.
+- **Updates:** an open page reloads itself when spark-monitor was updated.
 - **Tailscale:** requests through `tailscale serve` must also carry the Spark
   owner's Tailscale identity. Tailscale sets that header itself, and a client
   can't forge it. Requests through any other proxy are refused.
@@ -306,7 +399,10 @@ encode-time counters. Logs: `journalctl --user -u spark-monitor -f`.
 
 - **No monitor attached:** the NVIDIA driver may not keep a usable screen.
   A cheap HDMI dummy plug makes that reliable.
-- **Tests:** `cargo test` runs the unit tests, and
+- **Tests:** `make test` runs the unit tests; `make test-e2e` runs a real
+  server on a virtual screen, driven by headless Chrome (sign-in, viewers,
+  lock, watches, replay, the phone screen and the Spark Deck bridge), with
+  stand-ins so the real desktop is never touched.
   `cargo test --release -- --ignored --nocapture` runs the scroll benchmark.
 - **Connection log:** `journalctl --user -u spark-monitor` marks connections
   that came through Tailscale (`client 4 connected via Tailscale`).

@@ -1,0 +1,11 @@
+#!/bin/bash
+# Test stand-in: the memory cap lives in a file; the real app.slice is never touched.
+echo "systemctl $*" >> "$E2E_DIR/calls.log"
+case "$*" in
+  *show*app.slice*) echo "MemoryMax=$(cat "$E2E_DIR/memmax" 2>/dev/null || echo infinity)"; echo MemoryCurrent=4000000000 ;;
+  *set-property*app.slice*)
+    for a in "$@"; do case $a in
+      MemoryMax=infinity) echo infinity > "$E2E_DIR/memmax" ;;
+      MemoryMax=*G) g=${a#MemoryMax=}; echo $(( ${g%G} * 1073741824 )) > "$E2E_DIR/memmax" ;;
+    esac; done ;;
+esac

@@ -1,0 +1,9 @@
+#!/bin/bash
+# Test stand-in: the lock state lives in a file; the real session is never touched.
+echo "loginctl $*" >> "$E2E_DIR/calls.log"
+case "$*" in
+  *show-user*) echo c1 ;;
+  *show-session*) cat "$E2E_DIR/locked" 2>/dev/null || echo no ;;
+  lock-session*) echo yes > "$E2E_DIR/locked" ;;
+  unlock-session*) echo no > "$E2E_DIR/locked" ;;
+esac

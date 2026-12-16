@@ -1,0 +1,8 @@
+#!/bin/bash
+# Test stand-in: real xrandr on the Xvfb display, but rotation is only recorded.
+st=$E2E_DIR/fake.rot
+echo "xrandr $*" >> $E2E_DIR/fake.log
+for ((i=1;i<=$#;i++)); do if [ "${!i}" = "--rotate" ]; then j=$((i+1)); echo "${!j}" > $st; exit 0; fi; done
+r=$(cat $st 2>/dev/null || echo normal)
+if [ "$r" = normal ]; then exec /usr/bin/xrandr "$@"; fi
+/usr/bin/xrandr "$@" | sed -E "s/^(screen connected [0-9x+]+) /\1 $r /"

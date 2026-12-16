@@ -197,6 +197,7 @@
   body.m #ctl { position: fixed; top: calc(env(safe-area-inset-top) + 6px); left: 50%; transform: translateX(-50%); z-index: 8;
     background: var(--raise); padding: 4px 8px; border-radius: 16px; }
   body.m #hint { bottom: calc(var(--barh) + 30px); }
+  body.m.panel-open #ctl { display: none; }   /* the Spark tab lists who has control */
   body.m #toasts { bottom: calc(var(--barh) + 24px + env(safe-area-inset-bottom)); left: 12px; align-items: stretch; }
   .menu .row .ctl { display: flex; gap: 6px; align-items: center; }
   /* big numbers on the phone's Monitor tab */
@@ -223,6 +224,45 @@
   .alerts label { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; gap: 10px; }
   .alerts .note { color: var(--dim); line-height: 1.4; margin: 4px 0 6px; }
   .alerts .w { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; }
+  /* the Spark tab: lock, viewers, devices, watches, replay, memory guard */
+  .list .it { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--line); }
+  .list .it:last-child { border-bottom: 0; }
+  .list .it .who { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .list .it small { color: var(--dim); display: block; font-size: 11px; margin-top: 2px; }
+  .list .it .btnrow { flex: none; }
+  .list .empty { color: var(--dim); padding: 6px 0; }
+  .alerts select, .alerts input[type=text] { background: var(--bar); border: 1px solid var(--line); border-radius: 5px; padding: 5px 6px; color: var(--text); }
+  .pill { display: inline-block; border-radius: 10px; padding: 1px 7px; font-size: 11px; border: 1px solid var(--line); color: var(--dim); }
+  .pill.on { border-color: var(--good); color: var(--good); } .pill.warn { border-color: var(--warn); color: var(--warn); }
+  /* marking an area to watch */
+  #region { position: fixed; inset: 0; z-index: 30; cursor: crosshair; background: rgba(0,0,0,.28); touch-action: none; }
+  #region .box { position: absolute; border: 2px solid var(--accent); background: rgba(118,185,0,.14); border-radius: 2px; }
+  #region .help { position: absolute; top: calc(env(safe-area-inset-top) + 12px); left: 50%; transform: translateX(-50%); background: var(--raise);
+    border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; display: flex; gap: 10px; align-items: center; max-width: 92vw; }
+  .dlg { position: fixed; inset: 0; z-index: 35; background: rgba(0,0,0,.45); display: grid; place-items: center; }
+  .dlg > div { background: var(--raise); border: 1px solid var(--line); border-radius: 12px; padding: 16px; width: min(360px, 92vw); display: grid; gap: 10px; }
+  .dlg h3 { margin: 0; font-size: 15px; } .dlg .note { color: var(--dim); line-height: 1.4; }
+  .dlg input, .dlg select { background: var(--bar); border: 1px solid var(--line); border-radius: 6px; padding: 8px; color: var(--text); width: 100%; }
+  .dlg label { display: grid; gap: 4px; color: var(--dim); }
+  /* replay */
+  #replay { position: fixed; inset: 0; z-index: 40; background: #000; display: flex; flex-direction: column; }
+  #replay img { flex: 1; min-height: 0; width: 100%; object-fit: contain; }
+  #replay .ctrl { display: flex; gap: 8px; align-items: center; padding: 8px 10px calc(8px + env(safe-area-inset-bottom)); background: var(--raise); }
+  #replay input[type=range] { flex: 1; accent-color: var(--accent); }
+  #replay .when { min-width: 7.5em; text-align: center; font-variant-numeric: tabular-nums; }
+  /* the phone screen's app launcher */
+  .apps { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 6px; padding: 6px 4px; }
+  .apps button { background: var(--bar); border: 1px solid var(--line); border-radius: 8px; color: var(--text); padding: 8px 6px; min-height: 52px;
+    font: 12.5px/1.25 system-ui, sans-serif; overflow: hidden; white-space: normal; overflow-wrap: anywhere; }
+  .apps button:active { border-color: var(--accent); }
+  .wins .item.on { color: var(--accent); }
+  /* phone held sideways: the whole screen is the desktop; ⋯ brings the bar back */
+  #landbtn { position: fixed; right: 8px; bottom: 8px; z-index: 9; width: 40px; height: 40px; border-radius: 50%; border: 1px solid var(--line);
+    background: rgba(27,31,38,.7); color: var(--text); display: none; }
+  body.m.land:not(.barup) #bar { display: none; }
+  body.m.land:not(.barup) #view { top: 0; bottom: 0; }
+  body.m.land:not(.barup) #landbtn { display: block; }
+  body.m.land:not(.barup) #mbtns { bottom: 58px; }
   td .bell { background: none; border: 0; cursor: pointer; padding: 0 2px; filter: grayscale(1); opacity: .4; }
   td .bell.on { filter: none; opacity: 1; }
 </style>
@@ -256,12 +296,21 @@
   <button class="tb" id="b-kbd" title="Keyboard" hidden><svg class="i" viewBox="0 0 16 16"><rect x="1.5" y="4" width="13" height="8.5" rx="1.5"/><path d="M4 7h.01M6.5 7h.01M9 7h.01M11.5 7h.01M5 10h6"/></svg><span class="lbl m-only">Keyboard</span></button>
   <button class="tb" id="b-keys" title="Shortcuts"><span class="d-only">Keys ▾</span><svg class="i m-only" viewBox="0 0 16 16"><path d="M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z"/></svg><span class="lbl m-only">Keys</span></button>
   <button class="tb" id="b-monitor" title="System monitor"><svg class="i" viewBox="0 0 16 16"><path d="M1.5 9h3l2-5 3 8 2-4h3"/></svg><span class="lbl m-only">Monitor</span></button>
+  <button class="tb" id="b-apps" title="Apps on the phone screen" hidden><svg class="i" viewBox="0 0 16 16"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg><span class="lbl m-only">Apps</span></button>
   <button class="tb" id="b-files" title="Transfer files (~/Downloads)"><svg class="i" viewBox="0 0 16 16"><path d="M1.5 4.5v8h13v-7h-7l-1.5-1.5h-4.5z"/></svg><span class="lbl m-only">Files</span></button>
   <button class="tb" id="b-more" title="More"><span class="d-only">⋯</span><svg class="i m-only" viewBox="0 0 16 16"><path d="M3 8h.01M8 8h.01M13 8h.01" stroke-width="2.6"/></svg><span class="lbl m-only">More</span></button>
   <button class="tb d-only" id="b-scale" title="Fit to window / actual pixels">Fit</button>
   <button class="tb" id="b-full" title="Fullscreen (also captures shortcuts like Ctrl+W in Chrome/Edge)"><svg class="i" viewBox="0 0 12 12" style="width:12px;height:12px"><path d="M1 4.5V1h3.5M7.5 1H11v3.5M11 7.5V11H7.5M4.5 11H1V7.5"/></svg></button>
 
   <div class="menu" id="m-keys" hidden></div>
+  <div class="menu" id="m-apps" style="width:360px" hidden>
+    <div class="grab"></div>
+    <h4>Open windows</h4>
+    <div class="wins" id="ap-wins"></div>
+    <h4>Apps</h4>
+    <div class="apps" id="ap-list"></div>
+    <div class="note">Apps open full screen on the phone screen, at twice the size. Browsers get a profile of their own here.</div>
+  </div>
   <div class="menu" id="m-more" style="width:320px" hidden>
     <div class="grab"></div>
     <div class="row m-only" id="mm-view">Picture <span class="ctl" id="mm-ctl"></span></div>
@@ -277,6 +326,13 @@
     <div class="row" id="touch-row" hidden>Touch <select id="touch"><option value="trackpad">Trackpad</option><option value="direct">Tap where you touch</option></select></div>
     <div class="note" id="touch-note" hidden></div>
     <label class="row" id="cmd-wrap" hidden title="Send Cmd as Ctrl, so Cmd+C / Cmd+V work like on a Mac">Cmd ⌘ acts as Ctrl <input type="checkbox" id="cmd"></label>
+    <div class="sep"></div>
+    <button class="item" id="i-unlock" hidden>Unlock the Spark</button>
+    <button class="item" id="i-phone-screen">Phone screen <kbd>a portrait desktop</kbd></button>
+    <button class="item" id="i-main-screen" hidden>Back to the main screen</button>
+    <button class="item" id="i-watch">Tell me when this finishes… <kbd>watch an area</kbd></button>
+    <button class="item" id="i-replay">Replay <kbd>what happened</kbd></button>
+    <button class="item" id="i-ask" hidden>Ask Claude about this screen</button>
     <div class="sep"></div>
     <button class="item" id="i-paste">Paste from this device <kbd>types it</kbd></button>
     <button class="item" id="i-copy">Copy from Spark</button>
@@ -296,6 +352,7 @@
 </div>
 
 <div id="view"><canvas id="screen" tabindex="0" width="1280" height="720"></canvas></div>
+<button id="landbtn" title="Show the bar">⋯</button>
 <img id="rcur" alt="" hidden>
 <canvas id="loupe" width="280" height="280" hidden></canvas>
 <div id="mbtns" hidden><div class="strip" id="mb-scroll">scroll</div><button id="mb-r">R</button><button id="mb-l">L</button></div>
@@ -316,6 +373,7 @@
   <header>
     <button class="tab" data-tab="monitor">Monitor</button>
     <button class="tab" data-tab="files">Files</button>
+    <button class="tab" data-tab="spark">Spark</button>
     <div class="spacer"></div>
     <button class="tb" id="panel-close" title="Close">✕</button>
   </header>
@@ -336,6 +394,35 @@
       <div class="note" id="al-gpu-note" hidden>Spark Deck already sends this one, so spark-monitor stays quiet.</div>
       <div class="note">Tap 🔔 next to a process to be told when it ends, or is killed for running out of memory.</div>
       <div id="al-watch"></div>
+    </div>
+  </div>
+  <div class="body" id="tab-spark" hidden>
+    <div class="alerts">
+      <div class="sect"><span>Screen lock <span class="pill" id="sp-lockstate">…</span></span><button class="tb" id="sp-lockbtn">Lock now</button></div>
+      <label>Lock when everyone has left, after <select id="sp-lockmin"><option value="0">never</option><option>1</option><option>3</option><option>5</option><option>10</option><option>30</option></select> min</label>
+      <div class="note">While someone is viewing, the Spark never locks or blanks on its own. Locked, any signed-in device can unlock it with one tap: no password to type on a phone.</div>
+
+      <div class="sect"><span>Viewing now</span></div>
+      <div class="list" id="sp-viewers"></div>
+
+      <div class="sect"><span>Signed-in devices</span><button class="tb" id="sp-forget">Forget this device</button></div>
+      <div class="list" id="sp-keys"></div>
+      <div class="note">Each device signs in with a key of its own. One not used for 30 days is signed out by itself. To start over everywhere: <b>spark-monitor --rotate-token</b> on the Spark.</div>
+
+      <div class="sect"><span>Tell me when…</span><button class="tb" id="sp-watch">Watch an area</button></div>
+      <div class="list" id="sp-watches"></div>
+      <div class="note">Mark a progress bar, a log or a chat: your phone is told when it stops changing, or when it changes.</div>
+
+      <div class="sect"><span>Replay</span><button class="tb" id="sp-replay">Open</button></div>
+      <label>Keep a replay of the last <select id="sp-rephours"><option value="0">off</option><option>1</option><option>3</option><option>6</option><option>12</option><option>24</option></select> hours</label>
+      <div class="note" id="sp-repnote">A small picture every 10 seconds when the screen changes, kept on the Spark. Never of the lock screen.</div>
+
+      <div class="sect"><span>Memory guard <span class="pill" id="sp-guardstate">…</span></span></div>
+      <label>Cap apps and terminals at <select id="sp-guard"><option value="off">no cap</option></select></label>
+      <div class="note" id="sp-guardnote">A runaway program is stopped as soon as it reaches the cap, instead of the whole Spark freezing. The desktop itself is outside the cap.</div>
+
+      <div class="sect"><span>Phone screen <span class="pill" id="sp-phonestate">…</span></span><button class="tb" id="sp-phoneopen">Open</button></div>
+      <div class="note">A second, portrait desktop just for the phone: apps open full screen at twice the size, and the real monitor stays as it is. <a href="#" id="sp-phonestop">Stop it</a> to free its memory (it stops by itself after 2 idle hours).</div>
     </div>
   </div>
   <div class="body files" id="tab-files" hidden>
@@ -362,6 +449,11 @@ const $ = (id) => document.getElementById(id);
 const canvas = $("screen"), ctx = canvas.getContext("2d", { alpha: false });
 const view = $("view");
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+// The page that was served; the server says which one it is running now (see "features").
+const BUILD = "__BUILD__";
+// The phone screen: a second, portrait desktop (served at /phone/).
+const PHONE_SCREEN = location.pathname.startsWith("/phone");
+const EMBED = !!window.ReactNativeWebView;
 const hasVideo = "VideoDecoder" in window;
 
 // ---------- settings ----------
@@ -417,19 +509,44 @@ function download(blob, name) {
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
 
-// ---------- token ----------
-let token = null;
-function tokenFromHash() {
-  const t = new URLSearchParams(location.hash.slice(1)).get("token");
-  if (t) { localStorage.setItem("sm-token", t); history.replaceState(null, "", location.pathname); }
-  return t;
+// ---------- signing in ----------
+// The page keeps a key of its own for this device ("sm-token"), never the master token: a link
+// with #token= (or a one-time #ticket= from Spark Deck or a phone alert) is traded for one.
+let token = localStorage.getItem("sm-token");
+function deviceName() {
+  const ua = navigator.userAgent;
+  const kind = /Android/.test(ua) ? "Android phone" : /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad"
+    : /Mac/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows PC" : /Linux/.test(ua) ? "Linux computer" : "browser";
+  return EMBED ? `${kind} (Spark Deck)` : kind;
 }
-tokenFromHash();
-token = localStorage.getItem("sm-token");
-// A freshly pasted link with #token= in an open tab: use it.
-addEventListener("hashchange", () => {
-  const t = tokenFromHash();
-  if (t && t !== token) { token = t; $("overlay").classList.remove("show"); if (ws) ws.close(); else connect(); }
+async function signIn() {
+  const h = new URLSearchParams(location.hash.slice(1));
+  const master = h.get("token"), ticket = h.get("ticket");
+  if (master || ticket) history.replaceState(null, "", location.pathname);
+  const old = localStorage.getItem("sm-kind") === "key" ? null : token;   // a master token saved by an older version
+  const use = master || (ticket ? null : old);
+  if (!use && !ticket) return;
+  try {
+    const r = await fetch("/api/session", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Token": use || "" },
+      body: JSON.stringify({ ticket: ticket || undefined, name: deviceName() }),
+    });
+    if (r.ok) {
+      const j = await r.json();
+      token = j.key; localStorage.setItem("sm-token", token); localStorage.setItem("sm-kind", "key"); localStorage.setItem("sm-key-id", j.id);
+      return;
+    }
+    if (ticket && !master) toast("That sign-in link has expired or was used already.", "warn", null, 8000);
+    else if (master) { token = master; localStorage.setItem("sm-token", master); }   // not accepted: connect() says so
+    else localStorage.setItem("sm-kind", "key");   // already a device key
+  } catch { if (master) token = master; }
+}
+const signedIn = signIn();
+// A freshly pasted link in an open tab: use it.
+addEventListener("hashchange", async () => {
+  if (!/(^|[#&])(token|ticket)=/.test(location.hash)) return;
+  await signIn();
+  $("overlay").classList.remove("show"); if (ws) ws.close(); else connect();
 });
 const api = (path, opts = {}) => fetch(path, { ...opts, headers: { ...(opts.headers || {}), "X-Token": token || "" } });
 
@@ -440,10 +557,12 @@ function askToken(msg) {
   $("token").value = "";
   $("token").focus();
 }
-$("go").onclick = () => {
+$("go").onclick = async () => {
   const t = $("token").value.trim();
   if (!t) return;
+  localStorage.removeItem("sm-kind");
   token = t; localStorage.setItem("sm-token", t);
+  await signIn();
   $("overlay").classList.remove("show");
   connect();
 };
@@ -452,6 +571,7 @@ $("token").onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") $("g
 // ---------- connection ----------
 let serverStopped = false;
 let ws = null, W = 0, H = 0, retry = 0, everOpened = false, control = true, viewers = 1, retryAt = 0, retryTimer = null;
+let ctlInfo = null, everCtl = false;
 let drawChain = Promise.resolve();
 let frames = 0, bytes = 0, rtt = null, autoQ = null, dataUsed = 0;
 
@@ -468,15 +588,17 @@ function scheduleRetry() {
 
 async function connect() {
   clearTimeout(retryTimer);
+  await signedIn;
   if (!token) return askToken();
   setDot("wait");
-  if (!everOpened) banner("Connecting…");
+  if (!everOpened) banner(PHONE_SCREEN ? "Starting the phone screen…" : "Connecting…");
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(token)}`);
+  ws = new WebSocket(`${proto}://${location.host}${PHONE_SCREEN ? "/phone/ws" : "/ws"}?token=${encodeURIComponent(token)}`);
   ws.binaryType = "arraybuffer";
-  let opened = false, said_bye = false;
+  let opened = false, said_bye = false, byeMsg = null;
   ws.onopen = () => {
     opened = everOpened = true; retry = 0; serverStopped = false; setDot("ok"); banner(null); remote.load();
+    send({ t: "hello", name: deviceName() });
     applyMode();
     view_.sentPause = null; view_.update(); saver.apply();
     if (audio.on) audio.request();
@@ -486,7 +608,7 @@ async function connect() {
     dataUsed += typeof e.data === "string" ? e.data.length : e.data.byteLength;
     if (typeof e.data === "string") {
       const m = JSON.parse(e.data);
-      if (m.t === "bye") said_bye = true;
+      if (m.t === "bye") { said_bye = true; byeMsg = m.msg || null; }
       onText(m);
     } else onBinary(e.data);
   };
@@ -500,9 +622,12 @@ async function connect() {
       const r = await api("/api/files").catch(() => null);
       if (r && r.status === 401) return askToken("That token was not accepted. Paste the current one.");
     }
+    if (byeMsg && /disconnected/.test(byeMsg)) {
+      return banner(`${byeMsg} Reconnect when you want to come back.`, "bad", { label: "Reconnect", run: () => { retry = 0; connect(); } });
+    }
     scheduleRetry();
     serverStopped = serverStopped || said_bye;
-    const why = serverStopped ? "The server stopped." : opened ? "Connection lost." : "Cannot reach the server (is the SSH tunnel open?).";
+    const why = byeMsg ? byeMsg : serverStopped ? "The server stopped." : opened ? "Connection lost." : "Cannot reach the server (is the SSH tunnel open?).";
     banner(() => `${why} Reconnecting in ${Math.max(0, Math.ceil((retryAt - performance.now()) / 1000))}s (attempt ${retry})…`,
       opened ? "" : "bad", { label: "Retry now", run: () => { retry = 0; connect(); } });
   };
@@ -511,6 +636,7 @@ async function connect() {
 function onText(m) {
   switch (m.t) {
     case "init":
+      if (m.w !== W || m.h !== H) viewMem.restore(m.w, m.h);
       W = m.w; H = m.h;
       if (mobileReady) mouseBtns.update();
       canvas.width = W; canvas.height = H;
@@ -523,13 +649,30 @@ function onText(m) {
     case "notice": toast(m.msg, m.level === "error" ? "bad" : ""); break;
     case "q": autoQ = m.auto ? m.v : null; break;
     case "P": rtt = performance.now() - m.i; break;
-    case "ctl": { const had = control; control = m.control; viewers = m.viewers; updateControl(); if (control && !had) phone.autoApply(); break; }
+    case "ctl": {
+      const had = control; control = m.control; viewers = m.viewers; ctlInfo = m; updateControl();
+      if (control && !had) { phone.autoApply(); if (everCtl) bridge.haptic("success"); }
+      everCtl = true; spark.renderViewers(); break;
+    }
+    case "lock": lockState.on(m.locked); break;
+    case "net": saver.relay = m.relay || null; saver.apply(); break;
+    case "apps": apps.onApps(m.list); break;
+    case "wins": apps.onWins(m.list); break;
     case "clip": clipboard.fromRemote(m.text); break;
     case "clipget": clipboard.onGet(m.text); break;
     case "phone": phone.onState(m.p); break;
     case "modes": onModes(m); break;
     case "audio": audio.onInfo(m); break;
-    case "features": $("res").disabled = false; break;
+    case "features":
+      $("res").disabled = false;
+      // A newer page is being served (spark-monitor was updated): load it, once.
+      if (m.build && m.build !== BUILD && sessionStorage.getItem("sm-reloaded") !== m.build) {
+        sessionStorage.setItem("sm-reloaded", m.build);
+        toast("spark-monitor was updated: loading the new version…");
+        setTimeout(() => location.reload(), 600);
+      }
+      if (m.phoneScreen) apps.load();
+      break;
     case "video":
       if (!m.on) {
         video.reset();
@@ -703,7 +846,7 @@ function applyMode() {
   if (m === "video") { send({ t: "video", on: true }); }
   else { video.reset(); send({ t: "video", on: false }); send({ t: "q", v: m === "auto" ? 0 : +m }); }
 }
-$("mode").onchange = (e) => { settings.mode = e.target.value; save(); applyMode(); canvas.focus(); };
+$("mode").onchange = (e) => { settings.mode = e.target.value; settings.modeChosen = true; save(); applyMode(); canvas.focus(); };
 
 // ---------- control (one controller, others view) ----------
 function updateControl() {
@@ -712,7 +855,8 @@ function updateControl() {
   if (mobileReady) mouseBtns.update();
   el.innerHTML = "";
   if (!control) {
-    const tag = document.createElement("span"); tag.className = "tag"; tag.textContent = "View only"; el.append(tag);
+    const tag = document.createElement("span"); tag.className = "tag";
+    tag.textContent = ctlInfo?.holder ? `${ctlInfo.holder} has control` : "View only"; el.append(tag);
     const b = document.createElement("button"); b.className = "tb"; b.textContent = "Take control";
     b.onclick = () => { send({ t: "take" }); canvas.focus(); }; el.append(b);
   } else if (viewers > 1) {
@@ -722,10 +866,11 @@ function updateControl() {
 }
 function updateHint() {
   const hint = $("hint");
-  const menuOpen = !$("m-keys").hidden || !$("m-more").hidden;
+  const menuOpen = !$("m-keys").hidden || !$("m-more").hidden || !$("m-apps").hidden;
   if (!ws || ws.readyState !== 1 || !W || menuOpen || $("overlay").classList.contains("show")) { hint.hidden = true; return; }
   if (!control) {
     hint.hidden = false; hint.innerHTML = "View only. <b>Click here to take control</b>";
+    if (ctlInfo?.holder) hint.firstChild.textContent = `${ctlInfo.holder} is using it. `;
     hint.onclick = () => { send({ t: "take" }); canvas.focus(); };
   } else if (coarse || touch.used) {
     hint.hidden = true;
@@ -749,6 +894,9 @@ function layout() {
   canvas.style.height = `${ch}px`;
   const zoomed = settings.fit && touch.zoom > 1;
   view.classList.toggle("zoomed", zoomed);
+  if (zoomed && viewMem.pending) {
+    touch.panX = viewMem.pending.fx * cw; touch.panY = viewMem.pending.fy * ch; viewMem.pending = null;
+  }
   if (zoomed) {
     // Keep the zoomed screen covering the view (or centered, along an axis where it is smaller).
     touch.panX = cw <= vw ? (vw - cw) / 2 : Math.min(0, Math.max(vw - cw, touch.panX));
@@ -756,6 +904,7 @@ function layout() {
     canvas.style.left = `${Math.round(touch.panX)}px`; canvas.style.top = `${Math.round(touch.panY)}px`;
   } else { canvas.style.left = canvas.style.top = ""; }
   view.classList.toggle("native", !settings.fit);
+  viewMem.remember(cw, ch);
   $("b-scale").textContent = settings.fit ? "Fit" : "1:1";
   touch.placeCursor();
 }
@@ -810,7 +959,10 @@ function sendRes() {
 $("res").onchange = (e) => { settings.res = e.target.value; save(); sendRes(); };
 
 // ---------- menus & panel ----------
-function closeMenus() { $("m-keys").hidden = true; $("m-more").hidden = true; $("b-keys").classList.remove("on"); $("b-more").classList.remove("on"); updateHint(); }
+function closeMenus() {
+  for (const m of ["keys", "more", "apps"]) { $("m-" + m).hidden = true; $("b-" + m).classList.remove("on"); }
+  updateHint();
+}
 function toggleMenu(id, btn) {
   const open = $(id).hidden;
   closeMenus();
@@ -820,7 +972,7 @@ function toggleMenu(id, btn) {
 }
 $("b-keys").onclick = (e) => { e.stopPropagation(); toggleMenu("m-keys", $("b-keys")); };
 $("b-more").onclick = (e) => { e.stopPropagation(); toggleMenu("m-more", $("b-more")); };
-document.addEventListener("pointerdown", (e) => { if (!e.target.closest(".menu") && !e.target.closest("#b-keys,#b-more")) closeMenus(); });
+document.addEventListener("pointerdown", (e) => { if (!e.target.closest(".menu") && !e.target.closest("#b-keys,#b-more,#b-apps")) closeMenus(); });
 
 
 function openPanel(tab) {
@@ -835,16 +987,26 @@ function showTab() {
   document.querySelectorAll("#panel .tab").forEach((t) => t.classList.toggle("on", t.dataset.tab === settings.tab));
   $("tab-monitor").hidden = settings.tab !== "monitor";
   $("tab-files").hidden = settings.tab !== "files";
-  $("b-monitor").classList.toggle("on", !$("panel").hidden && settings.tab === "monitor");
+  $("tab-spark").hidden = settings.tab !== "spark";
+  $("b-monitor").classList.toggle("on", !$("panel").hidden && (settings.tab === "monitor" || settings.tab === "spark"));
   $("b-files").classList.toggle("on", !$("panel").hidden && settings.tab === "files");
   if (!$("panel").hidden && settings.tab === "files") files.load();
   $("b-desk").classList.toggle("on", $("panel").hidden);
+  document.body.classList.toggle("panel-open", !$("panel").hidden);
   if (!mobileReady) return;   // the parts below are set up further down
   if (!$("panel").hidden && settings.tab === "monitor") { drawCharts(); alerts.load(); }
+  if (!$("panel").hidden && settings.tab === "spark") spark.load();
   view_.update();
 }
 document.querySelectorAll("#panel .tab").forEach((t) => t.onclick = () => { settings.tab = t.dataset.tab; save(); showTab(); });
-$("b-monitor").onclick = () => openPanel("monitor");
+// Inside Spark Deck the app has its own monitor: the button opens the Spark tab instead.
+if (EMBED) {
+  document.querySelector('#panel .tab[data-tab="monitor"]').hidden = true;
+  if (settings.tab === "monitor") settings.tab = "spark";
+  $("b-monitor").title = "The Spark: lock, devices, watches, replay";
+  $("b-monitor").querySelector(".lbl").textContent = "Spark";
+}
+$("b-monitor").onclick = () => openPanel(EMBED ? "spark" : settings.tab === "spark" ? "spark" : "monitor");
 $("b-files").onclick = () => openPanel("files");
 $("panel-close").onclick = () => { closePanel(); canvas.focus(); };
 $("b-desk").onclick = () => { closeMenus(); closePanel(); };
@@ -1044,6 +1206,7 @@ const files = {
       const a = document.createElement("a");
       a.textContent = f.name; a.title = `Download ${f.name}`;
       a.href = `/api/files/download?name=${encodeURIComponent(f.name)}&token=${encodeURIComponent(token)}`;
+      if (EMBED) a.onclick = (e) => { e.preventDefault(); bridge.download(f.name); };
       const td = document.createElement("td"); td.className = "name"; td.append(a);
       const size = document.createElement("td"); size.className = "n"; size.textContent = fmtBytes(f.size);
       const when = document.createElement("td"); when.className = "n"; when.textContent = ago(f.mtime);
@@ -1100,6 +1263,7 @@ const clipboard = {
   pendingCopy: null,
   fromRemote(text) {
     this.lastSent = text; // already on both sides
+    if (EMBED) return bridge.copy(text, false);
     if (this.pendingCopy) { this.pendingCopy.resolve(text); this.pendingCopy = null; return; }
     if (!document.hasFocus() || !navigator.clipboard) return this.offer(text);
     navigator.clipboard.writeText(text).catch(() => this.offer(text));
@@ -1433,12 +1597,21 @@ document.addEventListener("visibilitychange", () => {
 
 // ---------- data saver ----------
 const saver = {
+  // The tailnet relay this device goes through, if it has no direct path to the Spark ("sin").
+  relay: null,
   wanted() {
     if (settings.saver !== "auto") return settings.saver === "on";
     const c = navigator.connection;
-    return !!c && (c.saveData || c.type === "cellular" || ["slow-2g", "2g", "3g"].includes(c.effectiveType));
+    return !!saver.relay || (!!c && (c.saveData || c.type === "cellular" || ["slow-2g", "2g", "3g"].includes(c.effectiveType)));
   },
-  apply() { send({ t: "saver", on: saver.wanted() }); $("saver").title = saver.wanted() ? "Data saver is on now" : "Data saver is off now"; },
+  apply() {
+    const on = saver.wanted();
+    send({ t: "saver", on });
+    $("saver").title = on ? "Data saver is on now" : "Data saver is off now";
+    $("saver-note").firstChild.textContent = saver.relay && settings.saver === "auto"
+      ? `On by itself: this device reaches the Spark through a Tailscale relay (${saver.relay}), which is slow. Half resolution, up to 12 fps. Used this session: `
+      : "Half resolution, up to 12 fps: about 4–6× less data. Used this session: ";
+  },
 };
 $("saver").value = settings.saver;
 $("saver").onchange = (e) => { settings.saver = e.target.value; save(); saver.apply(); };
@@ -1451,7 +1624,7 @@ const phone = {
     if (settings.phone !== "auto") return settings.phone;
     return matchMedia("(orientation: portrait)").matches ? "portrait" : "landscape";
   },
-  send() { if (control) send({ t: "phone", p: phone.preset() }); },
+  send() { if (control && !PHONE_SCREEN) send({ t: "phone", p: phone.preset() }); },
   autoApply() { if (settings.phoneAuto && settings.phone !== "off") phone.send(); },
   onState(p) {
     phone.state = p;
@@ -1555,6 +1728,7 @@ async function copyFromSpark() {
   closeMenus();
   const got = new Promise((res) => { clipboard.getWaiter = res; setTimeout(() => res(null), 3000); });
   send({ t: "clipget" });
+  if (EMBED) { const t = await got; return t == null ? toast("The Spark's clipboard is empty.", "warn") : bridge.copy(t, true); }
   const blob = got.then((t) => { if (t == null) throw new Error("empty"); return new Blob([t], { type: "text/plain" }); });
   try {
     if (window.ClipboardItem && navigator.clipboard?.write) await navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);
@@ -1570,7 +1744,8 @@ async function pasteFromDevice() {
   closeMenus();
   if (!control) return toast("View only: take control first.", "warn");
   let text;
-  try { text = await navigator.clipboard.readText(); } catch { return toast("This browser did not allow reading the clipboard.", "warn"); }
+  if (EMBED) text = await bridge.paste();
+  else try { text = await navigator.clipboard.readText(); } catch { return toast("This browser did not allow reading the clipboard.", "warn"); }
   if (!text) return toast("The clipboard here is empty.", "warn");
   clipboard.lastSent = text;
   send({ t: "clip", text });
@@ -1669,8 +1844,6 @@ for (const [id, b] of [["mb-l", 1], ["mb-r", 3]]) {
   strip.addEventListener("pointerup", end); strip.addEventListener("pointercancel", end);
 }
 
-mobileReady = true;
-showTab();
 
 // ---------- magnifier (tap mode: hold, aim, let go to click) ----------
 const loupe = {
@@ -1694,13 +1867,348 @@ const loupe = {
 
 // ---------- inside the Spark Deck app (its WebView) ----------
 // The app's own tab bar is hidden on this screen, so the page offers the way back.
-if (window.ReactNativeWebView) {
+// The app and the page talk through `bridge`: the app answers by calling smBridge(msg).
+const bridge = {
+  waiting: {}, n: 0,
+  post(m) { if (EMBED) window.ReactNativeWebView.postMessage(JSON.stringify(m)); },
+  ask(m, ms = 4000) {
+    const id = ++bridge.n;
+    return new Promise((res) => { bridge.waiting[id] = res; setTimeout(() => { if (bridge.waiting[id]) { delete bridge.waiting[id]; res(null); } }, ms); bridge.post({ ...m, id }); });
+  },
+  haptic(kind = "light") { bridge.post({ t: "haptic", kind }); },
+  copy(text, say) { bridge.post({ t: "copy", text }); if (say) toast("Copied from the Spark", "good"); },
+  async paste() { const r = await bridge.ask({ t: "paste" }); return r?.text ?? ""; },
+  async download(name) {
+    const r = await api("/api/ticket", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "download", name }) }).catch(() => null);
+    if (!r || !r.ok) return toast("Download failed", "bad");
+    bridge.post({ t: "open", url: `${location.origin}/api/files/download?ticket=${(await r.json()).ticket}` });
+    toast(`Downloading ${name} in your browser…`);
+  },
+};
+window.smBridge = (m) => {
+  if (m && m.id && bridge.waiting[m.id]) { bridge.waiting[m.id](m); delete bridge.waiting[m.id]; }
+};
+if (EMBED) {
   document.body.classList.add("embed");
   $("b-deck").hidden = false;
-  $("b-deck").onclick = () => window.ReactNativeWebView.postMessage(JSON.stringify({ t: "back" }));
+  $("b-deck").onclick = () => bridge.post({ t: "back" });
   // Tell the app whether the picture is live (it keeps the phone awake only then).
-  document.addEventListener("visibilitychange", () => window.ReactNativeWebView.postMessage(JSON.stringify({ t: "visible", on: !document.hidden })));
+  document.addEventListener("visibilitychange", () => bridge.post({ t: "visible", on: !document.hidden }));
+  $("i-ask").hidden = PHONE_SCREEN;
+  $("b-full").onclick = () => land.toggleFull();
+  // Little taps you can feel: mouse buttons, keys, a long press that starts a drag.
+  document.addEventListener("pointerdown", (e) => { if (e.target.closest("#mbtns button, #keybar button, #bar > .tb")) bridge.haptic("light"); }, true);
 }
+
+
+// ---------- zoom and pan are remembered (per screen size) ----------
+var viewMem = {
+  pending: null, timer: null,
+  key: () => `sm-view${PHONE_SCREEN ? "-phone" : ""}`,
+  restore(w, h) {
+    const v = JSON.parse(localStorage.getItem(viewMem.key()) || "null");
+    if (!v || v.w !== w || v.h !== h || !(v.z > 1) || !settings.fit || touch.zoom > 1) return;
+    touch.zoom = Math.min(6, v.z); viewMem.pending = v;
+  },
+  remember(cw, ch) {
+    if (viewMem.pending || !W) return;
+    clearTimeout(viewMem.timer);
+    viewMem.timer = setTimeout(() => localStorage.setItem(viewMem.key(),
+      JSON.stringify({ w: W, h: H, z: touch.zoom, fx: touch.panX / cw, fy: touch.panY / ch })), 400);
+  },
+};
+
+// ---------- the Spark is locked ----------
+const lockState = {
+  locked: false,
+  on(l) {
+    lockState.locked = l;
+    $("i-unlock").hidden = !l || PHONE_SCREEN;
+    if (l && !PHONE_SCREEN) banner("The Spark is locked.", "", { label: "Unlock", run: lockState.unlock });
+    else if ($("banner-msg").textContent.startsWith("The Spark is locked")) banner(null);
+    spark.renderLock();
+  },
+  unlock() { send({ t: "unlock" }); bridge.haptic("success"); },
+};
+$("i-unlock").onclick = () => { closeMenus(); lockState.unlock(); };
+
+// ---------- the Spark tab ----------
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const btn = (label, run, cls = "tb") => { const b = el("button", cls, label); b.onclick = run; return b; };
+const ago2 = (ms) => { const s = (Date.now() - ms) / 1000; return s < 90 ? "just now" : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 172800 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`; };
+const spark = {
+  data: null, devs: null, watches: [],
+  async load() {
+    const get = (p) => api(p).then((r) => r.ok ? r.json() : null).catch(() => null);
+    const [a, b, c, d] = await Promise.all([get("/api/settings"), get("/api/devices"), get("/api/watch"), get("/api/phone-screen")]);
+    spark.data = a; spark.devs = b; spark.watches = c?.list || []; spark.phone = d;
+    spark.render();
+  },
+  async put(change) {
+    if (!spark.data) return;
+    const r = await api("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...spark.data.settings, ...change }) }).catch(() => null);
+    if (!r || !r.ok) toast(r ? await r.text() : "Not saved", "bad");
+    else { spark.data = await r.json(); spark.render(); }
+  },
+  renderLock() {
+    $("sp-lockstate").textContent = lockState.locked ? "locked" : "unlocked";
+    $("sp-lockstate").className = "pill " + (lockState.locked ? "warn" : "on");
+    $("sp-lockbtn").textContent = lockState.locked ? "Unlock" : "Lock now";
+  },
+  renderViewers() {
+    const box = $("sp-viewers"); if (!box) return;
+    box.innerHTML = "";
+    for (const v of ctlInfo?.list || []) {
+      const me = v.id === ctlInfo.you;
+      const it = el("div", "it"), who = el("div", "who", v.name + (me ? " (this one)" : ""));
+      who.append(el("small", "", v.control ? "has control" : "watching"));
+      const row = el("div", "btnrow");
+      if (!me && control && !v.control) row.append(btn("Give control", () => { send({ t: "give", to: v.id }); bridge.haptic(); }));
+      if (!me) row.append(btn("Disconnect", () => send({ t: "kick", id: v.id })));
+      it.append(who, row); box.append(it);
+    }
+  },
+  render() {
+    const d = spark.data, s = d?.settings;
+    spark.renderLock(); spark.renderViewers();
+    if (s) {
+      const lm = $("sp-lockmin"), v = s.lockOnLeave ? String(s.lockAfterMin) : "0";
+      if (![...lm.options].some((o) => o.value === v)) lm.append(new Option(v, v));
+      lm.value = v;
+      const rh = $("sp-rephours"), rv = s.replay ? String(s.replayHours) : "0";
+      if (![...rh.options].some((o) => o.value === rv)) rh.append(new Option(rv, rv));
+      rh.value = rv;
+      $("sp-repnote").textContent = (d.replay.frames ? `${d.replay.frames} picture${d.replay.frames === 1 ? "" : "s"}, from ${new Date(d.replay.from).toLocaleString()}. ` : "")
+        + "A small picture every 10 seconds when the screen changes, kept on the Spark. Never of the lock screen.";
+      const g = $("sp-guard"), sug = d.guard.suggestedGb;
+      g.innerHTML = "";
+      g.append(new Option("no cap", "off"));
+      for (const gb of [...new Set([sug - 32, sug - 16, sug, s.guardGb].filter((x) => x >= 8))].sort((a, b) => a - b))
+        g.append(new Option(`${gb} GB${gb === sug ? " (suggested)" : ""}`, String(gb)));
+      g.value = s.memoryGuard ? String(s.guardGb || sug) : "off";
+      const cap = d.guard.capBytes;
+      $("sp-guardstate").textContent = cap ? `${gib(d.guard.usedBytes)} of ${gib(cap)} GB used` : "off";
+      $("sp-guardstate").className = "pill " + (cap ? (d.guard.usedBytes > cap * 0.9 ? "warn" : "on") : "");
+    }
+    const keys = $("sp-keys"); keys.innerHTML = "";
+    const mine = localStorage.getItem("sm-key-id");
+    for (const k of spark.devs?.keys || []) {
+      const it = el("div", "it"), who = el("div", "who", k.name + (k.id === mine ? " (this one)" : ""));
+      who.append(el("small", "", `signed in ${new Date(k.created * 1000).toLocaleDateString()} · last used ${ago2(k.last_seen * 1000)}`));
+      it.append(who, btn("Forget", async () => {
+        if (k.id === mine) return spark.forgetMe();
+        await api(`/api/devices/${k.id}`, { method: "DELETE" }); spark.load();
+      }));
+      keys.append(it);
+    }
+    if (!keys.children.length) keys.append(el("div", "empty", "Only the access token so far."));
+    const ws_ = $("sp-watches"); ws_.innerHTML = "";
+    for (const w of spark.watches) {
+      const it = el("div", "it"), who = el("div", "who", w.label || "The marked area");
+      who.append(el("small", "", w.mode === "still" ? `tell me when it stops changing for ${w.minutes} min` : "tell me when it changes"));
+      it.append(who, btn("Stop", async () => { await api(`/api/watch/${w.id}`, { method: "DELETE" }); spark.load(); }));
+      ws_.append(it);
+    }
+    if (!spark.watches.length) ws_.append(el("div", "empty", "Nothing watched."));
+    $("sp-phonestate").textContent = spark.phone?.running ? "running" : "off";
+    $("sp-phonestate").className = "pill " + (spark.phone?.running ? "on" : "");
+  },
+  async forgetMe() {
+    await api("/api/session", { method: "DELETE" }).catch(() => {});
+    localStorage.removeItem("sm-token"); localStorage.removeItem("sm-kind"); localStorage.removeItem("sm-key-id");
+    token = null; if (ws) { ws.onclose = null; ws.close(); }
+    askToken("This device is signed out. Paste the access token, or open a link from Spark Deck, to sign in again.");
+  },
+};
+$("sp-lockbtn").onclick = () => lockState.locked ? lockState.unlock() : send({ t: "lock" });
+$("sp-lockmin").onchange = (e) => { const v = Number(e.target.value); spark.put(v ? { lockOnLeave: true, lockAfterMin: v } : { lockOnLeave: false }); };
+$("sp-rephours").onchange = (e) => {
+  const v = Number(e.target.value);
+  if (!v && spark.data?.replay.frames && !confirm("Turn the replay off and delete what was recorded?")) return spark.render();
+  spark.put(v ? { replay: true, replayHours: v } : { replay: false });
+};
+$("sp-guard").onchange = (e) => { const v = e.target.value; spark.put(v === "off" ? { memoryGuard: false } : { memoryGuard: true, guardGb: Number(v) }); };
+$("sp-forget").onclick = () => { if (confirm("Sign this device out? You will need the access token, or a link from Spark Deck, to come back.")) spark.forgetMe(); };
+$("sp-watch").onclick = () => regionSel.start();
+$("sp-replay").onclick = () => replay.open();
+$("sp-phoneopen").onclick = () => { location.href = "/phone/"; };
+$("sp-phonestop").onclick = async (e) => { e.preventDefault(); await api("/api/phone-screen", { method: "DELETE" }); spark.load(); };
+
+// ---------- "tell me when this finishes": mark an area of the screen ----------
+const regionSel = {
+  start() {
+    closeMenus(); closePanel();
+    if (!W) return;
+    const box = el("div", "box"), ov = el("div"); ov.id = "region";
+    const help = el("div", "help"); help.append(el("span", "", "Drag over the area to watch"), btn("Cancel", () => ov.remove()));
+    ov.append(help);
+    let a = null;
+    ov.onpointerdown = (e) => {
+      if (e.target.closest(".help")) return;
+      ov.setPointerCapture(e.pointerId); a = { x: e.clientX, y: e.clientY }; ov.append(box); place(e);
+    };
+    const place = (e) => {
+      const x = Math.min(a.x, e.clientX), y = Math.min(a.y, e.clientY);
+      Object.assign(box.style, { left: `${x}px`, top: `${y}px`, width: `${Math.abs(e.clientX - a.x)}px`, height: `${Math.abs(e.clientY - a.y)}px` });
+    };
+    ov.onpointermove = (e) => { if (a) place(e); };
+    ov.onpointerup = (e) => {
+      if (!a) return;
+      const r = canvas.getBoundingClientRect(), k = W / r.width;
+      const x0 = Math.max(0, (Math.min(a.x, e.clientX) - r.left) * k), y0 = Math.max(0, (Math.min(a.y, e.clientY) - r.top) * k);
+      const x1 = Math.min(W, (Math.max(a.x, e.clientX) - r.left) * k), y1 = Math.min(H, (Math.max(a.y, e.clientY) - r.top) * k);
+      a = null; ov.remove();
+      if (x1 - x0 < 8 || y1 - y0 < 8) return toast("That area is too small: drag over it.", "warn");
+      regionSel.ask(Math.round(x0), Math.round(y0), Math.round(x1 - x0), Math.round(y1 - y0));
+    };
+    document.body.append(ov);
+  },
+  ask(x, y, w, h) {
+    const d = el("div", "dlg"), c = el("div");
+    c.innerHTML = `<h3>Tell me when…</h3>
+      <label>It <select id="rw-mode"><option value="still">stops changing (it may be done)</option><option value="change">changes (something new appears)</option></select></label>
+      <label id="rw-min-l">for <select id="rw-min"><option>1</option><option selected>2</option><option>5</option><option>10</option><option>30</option></select> minutes</label>
+      <label>Name it <input id="rw-label" placeholder="e.g. Training run" maxlength="60"></label>
+      <div class="note">Checked every 5 seconds. Your phone gets the alert, then the watch ends.</div>
+      <div class="btnrow" style="justify-content:flex-end"></div>`;
+    d.append(c); document.body.append(d);
+    const go = async () => {
+      const body = { x, y, w, h, mode: $("rw-mode").value, minutes: Number($("rw-min").value), label: $("rw-label").value.trim() };
+      const r = await api("/api/watch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => null);
+      d.remove();
+      if (!r || !r.ok) return toast(r ? await r.text() : "Not saved", "bad");
+      toast(body.mode === "still" ? "Watching: your phone is told when it settles." : "Watching: your phone is told when it changes.", "good");
+      bridge.haptic("success");
+    };
+    $("rw-mode").onchange = () => { $("rw-min-l").hidden = $("rw-mode").value !== "still"; };
+    c.querySelector(".btnrow").append(btn("Cancel", () => d.remove()), btn("Watch", go));
+    d.onclick = (e) => { if (e.target === d) d.remove(); };
+  },
+};
+$("i-watch").onclick = () => regionSel.start();
+
+// ---------- replay: what the screen showed while nobody was looking ----------
+const replay = {
+  frames: [], i: 0, timer: null, ov: null,
+  async open() {
+    closeMenus();
+    const r = await api("/api/replay").catch(() => null);
+    const j = r && r.ok ? await r.json() : null;
+    if (!j || !j.frames.length) return toast("Nothing recorded yet. The replay keeps a picture every 10 s when the screen changes (Spark tab).", "warn", null, 7000);
+    replay.frames = j.frames;
+    const ov = el("div"); ov.id = "replay"; replay.ov = ov;
+    const img = el("img"), bar = el("div", "ctrl"), range = el("input"), when = el("span", "when");
+    range.type = "range"; range.min = 0; range.max = j.frames.length - 1;
+    const play = btn("▶", () => replay.play());
+    bar.append(btn("✕", () => replay.close()), play, range, when,
+      btn("Save", () => { const a = el("a"); a.href = img.src; a.download = `spark-replay-${replay.frames[replay.i]}.jpg`; a.click(); }));
+    ov.append(img, bar); document.body.append(ov);
+    replay.img = img; replay.range = range; replay.when = when; replay.playBtn = play;
+    range.oninput = () => replay.show(Number(range.value));
+    replay.show(j.frames.length - 1);
+  },
+  show(i) {
+    replay.i = Math.max(0, Math.min(replay.frames.length - 1, i));
+    const t = replay.frames[replay.i], d = new Date(t);
+    replay.img.src = `/api/replay/${t}?token=${encodeURIComponent(token)}`;
+    replay.range.value = replay.i;
+    replay.when.textContent = (d.toDateString() === new Date().toDateString() ? "" : d.toLocaleDateString() + " ") + d.toLocaleTimeString();
+    // Load the next few ahead, so playing is smooth.
+    for (let k = 1; k <= 3; k++) { const n = replay.frames[replay.i + k]; if (n) new Image().src = `/api/replay/${n}?token=${encodeURIComponent(token)}`; }
+  },
+  play() {
+    if (replay.timer) { clearInterval(replay.timer); replay.timer = null; replay.playBtn.textContent = "▶"; return; }
+    if (replay.i >= replay.frames.length - 1) replay.show(0);
+    replay.playBtn.textContent = "❚❚";
+    replay.timer = setInterval(() => { if (replay.i >= replay.frames.length - 1) replay.play(); else replay.show(replay.i + 1); }, 180);
+  },
+  close() { if (replay.timer) replay.play(); replay.ov?.remove(); replay.ov = null; },
+};
+$("i-replay").onclick = () => replay.open();
+document.addEventListener("keydown", (e) => {
+  if (!replay.ov) return;
+  if (e.key === "Escape") replay.close();
+  else if (e.key === "ArrowLeft") replay.show(replay.i - 1);
+  else if (e.key === "ArrowRight") replay.show(replay.i + 1);
+  else if (e.key === " ") { e.preventDefault(); replay.play(); }
+});
+
+// ---------- ask Claude (inside Spark Deck): the app sends this screenshot to Claude ----------
+$("i-ask").onclick = async () => {
+  closeMenus();
+  const r = await api("/api/snap", { method: "POST" }).catch(() => null);
+  if (!r || !r.ok) return toast("Could not take the screenshot", "bad");
+  bridge.post({ t: "ask", path: (await r.json()).path });
+};
+
+// ---------- the phone screen: apps and windows ----------
+const apps = {
+  load() { send({ t: "apps" }); send({ t: "wins" }); },
+  onApps(list) {
+    const box = $("ap-list"); box.innerHTML = "";
+    for (const a of list) box.append(btn(a.name, () => {
+      send({ t: "launch", id: a.id }); closeMenus(); bridge.haptic();
+      setTimeout(() => send({ t: "wins" }), 2000);
+    }));
+  },
+  shown: false,
+  onWins(list) {
+    // An empty phone screen: open the launcher straight away.
+    if (!apps.shown && !list.length && $("m-apps").hidden) { apps.shown = true; toggleMenu("m-apps", $("b-apps")); }
+    apps.shown = true;
+    const box = $("ap-wins"); box.innerHTML = "";
+    if (!list.length) box.append(el("div", "note", "No windows yet: start an app below."));
+    for (const w of list) {
+      const it = el("div", "item" + (w.active ? " on" : ""));
+      it.style.display = "flex"; it.style.justifyContent = "space-between"; it.style.alignItems = "center";
+      const name = el("span", "", w.title || "(untitled)"); name.style.overflow = "hidden"; name.style.textOverflow = "ellipsis";
+      name.onclick = () => { send({ t: "win", id: w.id, a: "activate" }); closeMenus(); };
+      it.append(name, btn("✕", () => send({ t: "win", id: w.id, a: "close" }), "tb x"));
+      box.append(it);
+    }
+  },
+};
+if (PHONE_SCREEN) {
+  document.title = "spark-monitor · phone screen";
+  $("b-apps").hidden = false; $("b-monitor").hidden = true;
+  $("i-phone-screen").hidden = true; $("i-main-screen").hidden = false;
+  for (const id of ["phone", "res"]) $(id).closest(".row").hidden = true;
+  for (const id of ["phone-note", "res-note", "phone-auto-row", "i-shot"]) $(id).hidden = true;
+  $("b-apps").onclick = (e) => { e.stopPropagation(); toggleMenu("m-apps", $("b-apps")); if (!$("m-apps").hidden) send({ t: "wins" }); };
+}
+$("i-phone-screen").onclick = () => { location.href = "/phone/"; };
+$("i-main-screen").onclick = () => { location.href = "/"; };
+
+// ---------- a phone held sideways: the desktop fills the screen ----------
+const land = {
+  full: false,
+  update() {
+    const l = mobile && matchMedia("(orientation: landscape)").matches;
+    document.body.classList.toggle("land", l);
+    if (!l) document.body.classList.remove("barup");
+    bridge.post({ t: "fullscreen", on: l || land.full });
+    requestAnimationFrame(layout);
+  },
+  toggleFull() { land.full = !land.full; bridge.post({ t: "fullscreen", on: land.full || document.body.classList.contains("land") }); },
+};
+matchMedia("(orientation: landscape)").addEventListener("change", land.update);
+addEventListener("resize", () => { if (document.body.classList.contains("land") !== (mobile && matchMedia("(orientation: landscape)").matches)) land.update(); });
+land.update();
+$("landbtn").onclick = () => { document.body.classList.add("barup"); requestAnimationFrame(layout); };
+view.addEventListener("pointerdown", () => {
+  if (document.body.classList.contains("barup") && $("m-keys").hidden && $("m-more").hidden && $("m-apps").hidden) {
+    document.body.classList.remove("barup"); requestAnimationFrame(layout);
+  }
+});
+
+// ---------- phones on a good connection start in video mode (smoother, less data) ----------
+setTimeout(function autoVideo() {
+  if (!mobile || !hasVideo || settings.modeChosen || settings.mode !== "auto") return;
+  if (!ws || ws.readyState !== 1 || rtt == null) return setTimeout(autoVideo, 5000);
+  if (saver.wanted() || rtt > 80) return;
+  settings.mode = "video"; settings.modeChosen = true; save(); $("mode").value = "video"; applyMode();
+  toast("Video mode: smoother on this connection. Change it in ⋯ › Picture.", "", null, 6000);
+}, 8000);
 
 // ---------- from anywhere: the Tailscale HTTPS address, if published ----------
 const remote = {
@@ -1711,11 +2219,13 @@ const remote = {
       remote.url = r.ok ? (await r.json()).url : null;
     } catch { remote.url = null; }
     $("remote-row").hidden = !remote.url;
-    if (remote.url) $("remote-note").textContent = `${remote.url} — open it on any device signed in to your Tailscale. The link includes your access token.`;
+    if (remote.url) $("remote-note").textContent = `${remote.url}: open it on any device signed in to your Tailscale. The copied link signs in once, within 10 minutes.`;
   },
 };
 $("i-remote").onclick = async () => {
-  const link = `${remote.url}/#token=${token}`;
+  const r = await api("/api/ticket", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "link" }) }).catch(() => null);
+  if (!r || !r.ok) return toast("Could not make a link", "bad");
+  const link = `${remote.url}/#ticket=${(await r.json()).ticket}`;
   try { await navigator.clipboard.writeText(link); toast("Link copied", "good"); }
   catch { toast(link, "", null, 15000); }
   closeMenus();
@@ -1753,6 +2263,7 @@ function evdev(code) {
   return c;
 }
 function inRemote(e) {
+  if (document.querySelector("#replay, .dlg, #region")) return false;
   return !$("overlay").classList.contains("show") && !e.target.closest("select, input, textarea, .menu, #panel");
 }
 // "Copy/paste modifier": Ctrl, or Cmd when it is mapped to Ctrl on a Mac.
@@ -1817,6 +2328,9 @@ function releaseAll(notify = true) {
 addEventListener("blur", () => releaseAll());
 document.addEventListener("visibilitychange", () => { if (document.hidden) releaseAll(); });
 
+// Everything is set up: show the tab the page opened on.
+mobileReady = true;
+showTab();
 connect();
 </script>
 </body>

@@ -64,6 +64,12 @@ impl Tailnet {
 
 /// The https address `tailscale serve` publishes `port` at, if it does.
 pub async fn url(port: u16) -> Option<String> {
+    // Set by the end-to-end tests (or a reverse proxy other than tailscale serve).
+    if let Ok(u) = std::env::var("SPARK_MONITOR_URL")
+        && !u.is_empty()
+    {
+        return Some(u.trim_end_matches('/').to_string());
+    }
     let d = tailscale_json(&["serve", "status", "--json"]).await?;
     let ours = |p: &str| p.ends_with(&format!("127.0.0.1:{port}")) || p.ends_with(&format!("localhost:{port}"));
     for (host_port, cfg) in d["Web"].as_object()? {
@@ -76,4 +82,37 @@ pub async fn url(port: u16) -> Option<String> {
         }
     }
     None
+}
+
+/// The client's tailnet address, from the header `tailscale serve` adds.
+pub fn client_ip(headers: &HeaderMap) -> Option<String> {
+    let v = headers.get("x-forwarded-for")?.to_str().ok()?;
+    Some(v.split(',').next()?.trim().to_string())
+}
+
+/// A tailnet device: its name, and how it reaches the Spark.
+#[derive(Clone, Debug, serde::Serialize, PartialEq)]
+pub struct Peer {
+    pub name: String,
+    pub os: String,
+    /// The DERP relay in use (e.g. "sin"), or None for a direct connection.
+    pub relay: Option<String>,
+}
+
+/// Look a tailnet address up in `tailscale status`.
+pub async fn peer(ip: &str) -> Option<Peer> {
+    let d = tailscale_json(&["status", "--json"]).await?;
+    d["Peer"].as_object()?.values().find_map(|p| {
+        let ips = p["TailscaleIPs"].as_array()?;
+        if !ips.iter().any(|a| a.as_str() == Some(ip)) {
+            return None;
+        }
+        let direct = p["CurAddr"].as_str().is_some_and(|a| !a.is_empty());
+        let relay = p["Relay"].as_str().filter(|r| !r.is_empty() && !direct).map(str::to_owned);
+        Some(Peer {
+            name: p["HostName"].as_str().unwrap_or("tailnet device").replace('\u{2019}', "'"),
+            os: p["OS"].as_str().unwrap_or_default().to_string(),
+            relay,
+        })
+    })
 }

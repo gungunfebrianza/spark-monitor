@@ -8,6 +8,10 @@
 //! - any program the kernel kills because memory ran out,
 //! - the Spark back online after a reboot (`spark-monitor --notify-boot`, from a boot-time unit),
 //! - a hot GPU, only when Spark Deck's own GPU alerts are off.
+//!
+//! Alerts carry buttons ("Stop it", "Open desktop", "Ignore 1 h"). Each button holds a
+//! single-use ticket (auth.rs), so the notification never contains the access token, and only
+//! the owner's tailnet devices can press them.
 
 use std::{
     path::PathBuf,
@@ -90,10 +94,13 @@ fn target(cfg: &Config) -> Option<(Ntfy, &'static str)> {
 }
 
 /// Post one notification (ntfy's JSON publishing). curl handles https for us.
-pub async fn push(n: &Ntfy, title: &str, message: &str, priority: u8, tags: &[&str], click: Option<&str>) -> Result<()> {
+async fn push(n: &Ntfy, title: &str, message: &str, priority: u8, tags: &[&str], click: Option<&str>, actions: Vec<serde_json::Value>) -> Result<()> {
     let mut body = json!({ "topic": n.topic, "title": title, "message": message, "priority": priority, "tags": tags });
     if let Some(c) = click {
         body["click"] = json!(c);
+    }
+    if !actions.is_empty() {
+        body["actions"] = json!(actions);
     }
     let mut child = Command::new("curl")
         .args(["-fsS", "-m", "10", "-o", "/dev/null", "-H", "Content-Type: application/json", "--data-binary", "@-", &n.server])
@@ -133,14 +140,15 @@ fn mem_used_pct() -> Option<(f64, f64, f64)> {
 }
 
 /// The process using the most memory: (name, bytes).
-fn biggest_process() -> Option<(String, f64)> {
+/// (name, bytes in memory, pid) of the biggest process.
+fn biggest_process() -> Option<(String, f64, u32)> {
     let page = 4096.0_f64.max(unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as f64);
     std::fs::read_dir("/proc")
         .ok()?
         .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
         .filter_map(|pid| {
             let rss: f64 = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?.split_whitespace().nth(1)?.parse().ok()?;
-            Some((proc_info(pid)?.0, rss * page))
+            Some((proc_info(pid)?.0, rss * page, pid))
         })
         .max_by(|a, b| a.1.total_cmp(&b.1))
 }
@@ -192,14 +200,42 @@ async fn gpu_temp() -> Option<f64> {
     String::from_utf8_lossy(&out.stdout).lines().next()?.trim().parse().ok()
 }
 
+/// Makes a ticket: (kind, what) → ticket. "login" tickets open the desktop; "act" ones run a
+/// button's action (see web.rs `act`).
+pub type Mint = std::sync::Arc<dyn Fn(&str, &str) -> String + Send + Sync>;
+
+/// A button on an alert.
+pub enum Button {
+    /// Opens the desktop (signed in by a login ticket).
+    Open,
+    /// Runs an action on the Spark, e.g. "stop:PID:START" or "snooze:memory".
+    Do(&'static str, String),
+}
+
 pub struct Alerts {
     cfg: Mutex<Config>,
+    mint: std::sync::OnceLock<Mint>,
+    snoozed: Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
 impl Alerts {
     pub fn load() -> Self {
         let cfg = std::fs::read(config_path()).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default();
-        Self { cfg: Mutex::new(cfg) }
+        Self { cfg: Mutex::new(cfg), mint: Default::default(), snoozed: Default::default() }
+    }
+
+    /// Alerts get buttons once the server can make tickets.
+    pub fn set_mint(&self, m: Mint) {
+        let _ = self.mint.set(m);
+    }
+
+    /// "Ignore 1 h" for one kind of alert.
+    pub fn snooze(&self, kind: &str, d: Duration) {
+        self.snoozed.lock().unwrap_or_else(|e| e.into_inner()).insert(kind.to_string(), std::time::Instant::now() + d);
+    }
+
+    fn is_snoozed(&self, kind: &str) -> bool {
+        self.snoozed.lock().unwrap_or_else(|e| e.into_inner()).get(kind).is_some_and(|t| *t > std::time::Instant::now())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Config> {
@@ -268,13 +304,39 @@ impl Alerts {
 
     /// Send one alert; tapping it opens spark-monitor (`port`) when it is on the tailnet.
     pub async fn send(&self, title: &str, message: &str, priority: u8, tags: &[&str], port: Option<u16>) -> Result<()> {
+        let buttons = if port.is_some() { vec![Button::Open] } else { Vec::new() };
+        self.send_with(title, message, priority, tags, port, buttons).await
+    }
+
+    /// Send one alert with buttons. Without a tailnet address (or a server to make tickets)
+    /// it goes out plain.
+    pub async fn send_with(&self, title: &str, message: &str, priority: u8, tags: &[&str], port: Option<u16>, buttons: Vec<Button>) -> Result<()> {
         let to = target(&self.lock().clone());
         let (n, _) = to.context("no ntfy server: turn on notifications in Spark Deck")?;
-        let click = match port {
+        let base = match port {
             Some(p) => crate::tailnet::url(p).await,
             None => None,
         };
-        push(&n, title, message, priority, tags, click.as_deref()).await
+        let mint = self.mint.get();
+        // Tapping the alert opens the desktop, signed in for the next 12 hours (once).
+        let click = match (&base, mint) {
+            (Some(b), Some(m)) => Some(format!("{b}/#ticket={}", m("login", ""))),
+            (Some(b), None) => Some(b.clone()),
+            _ => None,
+        };
+        let mut actions = Vec::new();
+        if let (Some(b), Some(m)) = (&base, mint) {
+            for btn in buttons {
+                actions.push(match btn {
+                    Button::Open => json!({ "action": "view", "label": "Open desktop", "url": format!("{b}/#ticket={}", m("login", "")), "clear": true }),
+                    Button::Do(label, what) => json!({
+                        "action": "http", "label": label, "method": "POST", "clear": true,
+                        "url": format!("{b}/api/act/{}", m("act", &what)),
+                    }),
+                });
+            }
+        }
+        push(&n, title, message, priority, tags, click.as_deref(), actions).await
     }
 
     /// Check memory, watched processes and (if needed) GPU temperature, forever.
@@ -297,11 +359,21 @@ impl Alerts {
                 && let Some((pct, used, total)) = mem_used_pct()
             {
                 mem_high = if pct >= MEM_ALERT { mem_high + 1 } else { 0 };
-                if mem_high >= 3 && !mem_alerted {
+                if mem_high >= 3 && !mem_alerted && !self.is_snoozed("memory") {
                     mem_alerted = true;
-                    let top = biggest_process().map_or(String::new(), |(n, b)| format!(" Biggest: {n} ({}).", gb(b)));
-                    let msg = format!("{pct:.0}% used ({} of {}).{top} Programs may be killed soon.", gb(used), gb(total));
-                    self.report(self.send("Spark memory almost full", &msg, 4, &["warning"], click).await);
+                    let top = biggest_process();
+                    let top_text = top.as_ref().map_or(String::new(), |(n, b, _)| format!(" Biggest: {n} ({}).", gb(*b)));
+                    let msg = format!("{pct:.0}% used ({} of {}).{top_text} Programs may be killed soon.", gb(used), gb(total));
+                    let mut buttons = Vec::new();
+                    if let Some((name, _, pid)) = &top
+                        && let Some((_, start)) = proc_info(*pid)
+                        && !crate::guard::protected(name)
+                    {
+                        buttons.push(Button::Do("Stop it", format!("stop:{pid}:{start}")));
+                    }
+                    buttons.push(Button::Open);
+                    buttons.push(Button::Do("Ignore 1 h", "snooze:memory".into()));
+                    self.report(self.send_with("Spark memory almost full", &msg, 4, &["warning"], click, buttons).await);
                 } else if pct < MEM_REARM {
                     mem_alerted = false;
                 }
@@ -347,9 +419,10 @@ impl Alerts {
                 && let Some(t) = gpu_temp().await
             {
                 gpu_high = if t >= GPU_ALERT { gpu_high + 1 } else { 0 };
-                if gpu_high >= 2 && !gpu_alerted {
+                if gpu_high >= 2 && !gpu_alerted && !self.is_snoozed("gpu") {
                     gpu_alerted = true;
-                    self.report(self.send(&format!("GPU is hot: {t:.0}°C"), "It has stayed above 85°C for 30 seconds.", 4, &["fire"], click).await);
+                    let buttons = vec![Button::Open, Button::Do("Ignore 1 h", "snooze:gpu".into())];
+                    self.report(self.send_with(&format!("GPU is hot: {t:.0}°C"), "It has stayed above 85°C for 30 seconds.", 4, &["fire"], click, buttons).await);
                 } else if t < GPU_REARM {
                     gpu_alerted = false;
                 }
@@ -366,13 +439,14 @@ impl Alerts {
 
 /// `spark-monitor --notify-boot`: run once at boot (spark-monitor-boot.service). Tells the
 /// phone the Spark is back, retrying until the network and the ntfy server are up.
-pub async fn notify_boot(port: u16) -> Result<()> {
+pub async fn notify_boot(port: u16, force: bool) -> Result<()> {
     let alerts = Alerts::load();
-    if !alerts.lock().boot {
+    if !alerts.lock().boot && !force {
         return Ok(());
     }
     let up: f64 = std::fs::read_to_string("/proc/uptime")?.split_whitespace().next().context("uptime")?.parse()?;
-    if up > 15.0 * 60.0 {
+    if up > 15.0 * 60.0 && !force {
+        eprintln!("the Spark has been up {:.0} minutes: not a boot, nothing sent (--force sends it anyway)", up / 60.0);
         return Ok(()); // a restart of the unit, not a boot
     }
     let autologin = std::fs::read_to_string("/etc/gdm3/custom.conf").is_ok_and(|t| {
@@ -386,9 +460,11 @@ pub async fn notify_boot(port: u16) -> Result<()> {
     } else {
         "It is waiting at the login screen: log in at the Spark (automatic login is off) before spark-monitor can show the desktop. Spark Deck works already."
     };
+    // Sent by hand (--force) on a Spark that has been up a while: say it's a test.
+    let title = if up > 15.0 * 60.0 { "Test: Spark is back online" } else { "Spark is back online" };
     let mut last = None;
     for _ in 0..30 {
-        match alerts.send("Spark is back online", msg, 3, &["electric_plug"], autologin.then_some(port)).await {
+        match alerts.send(title, msg, 3, &["electric_plug"], autologin.then_some(port)).await {
             Ok(()) => return Ok(()),
             Err(e) => last = Some(e),
         }

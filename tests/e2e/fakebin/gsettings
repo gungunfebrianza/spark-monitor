@@ -1,0 +1,8 @@
+#!/bin/bash
+# Test stand-in: keeps the two scaling keys in a file.
+st=$E2E_DIR/fake.gs
+echo "gsettings $*" >> $E2E_DIR/fake.log
+[ -f $st ] || printf 'scaling-factor=uint32 0\ntext-scaling-factor=1.0\n' > $st
+if [ "$1" = get ]; then grep "^$3=" $st | cut -d= -f2; exit 0; fi
+if [ "$1" = set ]; then v="$4"; [ "$3" = scaling-factor ] && v="uint32 $4"; grep -v "^$3=" $st > $st.n; echo "$3=$v" >> $st.n; mv $st.n $st; exit 0; fi
+exit 1

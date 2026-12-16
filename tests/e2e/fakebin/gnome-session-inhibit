@@ -1,0 +1,3 @@
+#!/bin/bash
+echo "inhibit $$" >> "$E2E_DIR/calls.log"
+exec sleep infinity
