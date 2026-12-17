@@ -332,6 +332,23 @@ kept). One catch: GNOME's keyring is unlocked by the login password, so an app
 that keeps passwords there may ask for it once after a reboot.
 `./autologin.sh off` puts the login screen back.
 
+### Without a monitor
+
+Unplug the HDMI cable, or switch the monitor to another input, and the desktop
+is left with no screen: GNOME can crash ("Oh no! Something has gone wrong")
+and there is nothing to show. To keep the screen when the monitor goes away,
+plug the monitor in and run:
+
+```sh
+./headless-display.sh save-edid   # remember the monitor while it's connected
+./headless-display.sh on          # asks for your password: edits /etc/X11/xorg.conf (a copy is kept)
+```
+
+Then reboot, or run `sudo systemctl restart gdm3`. The NVIDIA driver then
+always treats the HDMI output as connected to that monitor, cable or not, and
+the desktop stays at its resolution. HDMI sound stays available, so
+spark-monitor's audio keeps working. `./headless-display.sh off` undoes it.
+
 ## Using it
 
 | Control | What it does |
