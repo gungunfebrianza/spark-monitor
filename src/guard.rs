@@ -25,11 +25,15 @@ pub struct Settings {
     pub guard_gb: u32,
     pub replay: bool,
     pub replay_hours: u32,
+    /// Desktop Doctor: restart a crashed or stuck desktop by itself (doctor.rs).
+    pub doctor: bool,
+    /// Rescue shell: a terminal in the page (shell.rs).
+    pub shell: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { lock_on_leave: true, lock_after_min: 3, memory_guard: true, guard_gb: 0, replay: true, replay_hours: 6 }
+        Self { lock_on_leave: true, lock_after_min: 3, memory_guard: true, guard_gb: 0, replay: true, replay_hours: 6, doctor: true, shell: true }
     }
 }
 

@@ -8,7 +8,16 @@
 //!   tiles. Scrolling is detected and sent as "copy these pixels" instead of
 //!   new images. Changed tiles go out as JPEG at the client's quality (adapted
 //!   to its network when on Auto); tiles that then stay still are re-sent once
-//!   at high quality (4:4:4) so text ends up crisp.
+//!   at high quality (4:4:4) so text ends up crisp. Tiles with few colours (text
+//!   on a plain background, UI chrome) go out as lossless PNG instead: sharp at
+//!   once, smaller, and never re-sent. In a big update the tiles around the
+//!   mouse pointer are encoded and sent first, so what you work on shows first.
+//!   Tile memory: the browser keeps finished tiles in a cache it was told to
+//!   fill; when a tile it has had before comes back (switching windows or
+//!   workspaces), it is told "draw cached tile N here" instead of a new image.
+//!   Zoomed in, only the part the client can see (plus a margin) is sent; the
+//!   rest waits until it comes into view. Right after a key press, a change is
+//!   grabbed and sent at once, so typed letters appear without waiting.
 //! * Video mode: the whole frame is fed to a hardware H.264 encoder.
 //!
 //! Flow control: each client has a few unacknowledged frames at most, so a
@@ -33,7 +42,6 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use axum::extract::ws::Message;
-use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use rayon::prelude::*;
 use tokio::sync::mpsc::{Sender, error::TrySendError};
 use x11rb::{
@@ -48,7 +56,7 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
-use crate::{sys, video};
+use crate::{codec, sys, video};
 
 const TILE: usize = 64;
 const MAX_IN_FLIGHT: usize = 2;
@@ -68,6 +76,19 @@ const VIDEO_REPEATS: u8 = 3;
 const VIDEO_REPEAT_GAP: Duration = Duration::from_millis(150);
 /// Data saver: at most this many frames a second, at half resolution.
 const SAVER_GAP: Duration = Duration::from_millis(1000 / 12);
+/// A changed tile with at most this many colours goes out lossless (PNG).
+const FEW_COLOURS: usize = 16;
+/// Lossless output above this many bytes per tile is compared with JPEG, and the smaller one wins.
+const PNG_BUDGET: usize = 1024;
+/// Updates of at least this many tiles send the tiles around the pointer first, in their own message.
+const SPLIT_MIN_TILES: usize = 48;
+/// "Around the pointer": this many tiles to each side, and above and below.
+const NEAR_COLS: usize = 4;
+const NEAR_ROWS: usize = 3;
+/// Most tile-cache slots a client may ask for (each is one 64x64 tile in its cache).
+const MAX_CACHE_SLOTS: usize = 4096;
+/// After a key press, this long: grab as soon as something changes, and allow one more frame in flight.
+const FAST_LANE: Duration = Duration::from_millis(300);
 
 const MSG_FRAME: u8 = 1;
 const MSG_CURSOR: u8 = 2;
@@ -86,7 +107,9 @@ pub struct Config {
 }
 
 pub enum Cmd {
-    Join { id: u64, out: Sender<Message> },
+    /// A new client; `cache`: slots in its tile cache (0: none), known from the start so even
+    /// the first full picture is kept.
+    Join { id: u64, out: Sender<Message>, cache: usize },
     Leave(u64),
     /// The client drew a frame.
     Ack(u64),
@@ -104,6 +127,10 @@ pub enum Cmd {
     Pause(u64, bool),
     /// Data saver: half resolution, at most 12 frames a second.
     Saver(u64, bool),
+    /// The part of the screen the client can see (x, y, w, h), or None for all of it.
+    View(u64, Option<(usize, usize, usize, usize)>),
+    /// The client in control just pressed a key: send what changes next at once.
+    Typed(u64),
 }
 
 /// Handle to the capture thread.
@@ -173,7 +200,7 @@ fn service(cfg: Config, rx: Receiver<Cmd>, waker: Arc<sys::Waker>) {
 fn handle_cmd(cmd: Cmd, clients: &mut Vec<Client>, cfg: &Config) -> bool {
     let find = |clients: &mut Vec<Client>, id: u64| clients.iter_mut().position(|c| c.id == id);
     match cmd {
-        Cmd::Join { id, out } => clients.push(Client::new(id, out, cfg)),
+        Cmd::Join { id, out, cache } => clients.push(Client::new(id, out, cache, cfg)),
         Cmd::Leave(id) => clients.retain(|c| c.id != id),
         Cmd::CheckGeometry => return true,
         Cmd::Ack(id) => {
@@ -244,8 +271,87 @@ fn handle_cmd(cmd: Cmd, clients: &mut Vec<Client>, cfg: &Config) -> bool {
                 }
             }
         }
+        Cmd::View(id, v) => {
+            if let Some(i) = find(clients, id) {
+                let c = &mut clients[i];
+                if c.view != v {
+                    c.view = v;
+                    c.update_visible();
+                }
+            }
+        }
+        Cmd::Typed(id) => {
+            if let Some(i) = find(clients, id) {
+                clients[i].fast_lane = Some(Instant::now() + FAST_LANE);
+            }
+        }
     }
     false
+}
+
+/// What a client's tile cache holds, by tile content. The server decides which slot gets what;
+/// the browser just stores and draws ("save tile at x,y in slot N", "draw slot N at x,y").
+struct TileCache {
+    slots: Vec<Option<u128>>,
+    used: Vec<u64>,
+    map: HashMap<u128, u16>,
+    clock: u64,
+}
+
+impl TileCache {
+    fn new(n: usize) -> Self {
+        Self { slots: vec![None; n], used: vec![0; n], map: HashMap::new(), clock: 0 }
+    }
+    fn clear(&mut self) {
+        self.slots.fill(None);
+        self.used.fill(0);
+        self.map.clear();
+    }
+    fn get(&self, h: u128) -> Option<u16> {
+        self.map.get(&h).copied()
+    }
+    fn touch(&mut self, slot: u16) {
+        self.clock += 1;
+        self.used[slot as usize] = self.clock;
+    }
+    /// Remember `h`; returns the slot the client must store it in, or None if it has it already.
+    fn insert(&mut self, h: u128) -> Option<u16> {
+        if let Some(&slot) = self.map.get(&h) {
+            self.touch(slot);
+            return None;
+        }
+        let slot = match self.slots.iter().position(Option::is_none) {
+            Some(i) => i,
+            None => (0..self.slots.len()).min_by_key(|&i| self.used[i]).expect("cache has slots"),
+        };
+        if let Some(old) = self.slots[slot].take() {
+            self.map.remove(&old);
+        }
+        self.slots[slot] = Some(h);
+        self.map.insert(h, slot as u16);
+        self.touch(slot as u16);
+        Some(slot as u16)
+    }
+}
+
+/// A 128-bit fingerprint of a tile's pixels and size (two independent 64-bit hashes).
+fn tile_hash(buf: &[u8], stride: usize, x: usize, y: usize, w: usize, h: usize) -> u128 {
+    let (mut a, mut b): (u64, u64) = (0x9e37_79b9_7f4a_7c15 ^ (w as u64) << 8 ^ h as u64, 0xc2b2_ae3d_27d4_eb4f);
+    for r in 0..h {
+        let o = (y + r) * stride + x * 4;
+        let (words, rest) = buf[o..o + w * 4].as_chunks::<8>();
+        for c in words {
+            let v = u64::from_le_bytes(*c);
+            a = (a ^ v).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(23);
+            b = (b.wrapping_add(v)).wrapping_mul(0xff51_afd7_ed55_8ccd).rotate_left(31);
+        }
+        for &v in rest {
+            a = (a ^ v as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            b = b.wrapping_add(v as u64).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        }
+        b ^= b >> 33;
+    }
+    (a as u128) << 64 | b as u128
 }
 
 /// Screen size in pixels and tiles.
@@ -308,10 +414,21 @@ struct Client {
     paused: bool,
     saver: bool,
     last_frame: Option<Instant>,
+    /// Tile memory in the browser, if it keeps one.
+    cache: Option<TileCache>,
+    /// What the client can see (pixels), or None for the whole screen.
+    view: Option<(usize, usize, usize, usize)>,
+    /// Per tile: inside the view (plus a margin).
+    visible: Vec<bool>,
+    /// Per tile: changed while out of view; sent when it comes into view.
+    deferred: Vec<bool>,
+    /// Until when updates take the fast lane (just after a key press).
+    fast_lane: Option<Instant>,
 }
 
 impl Client {
-    fn new(id: u64, out: Sender<Message>, cfg: &Config) -> Self {
+    fn new(id: u64, out: Sender<Message>, cache: usize, cfg: &Config) -> Self {
+        let cache = cache.min(MAX_CACHE_SLOTS);
         let mut c = Self {
             id,
             out,
@@ -336,6 +453,11 @@ impl Client {
             paused: false,
             saver: false,
             last_frame: None,
+            cache: (cache > 0).then(|| TileCache::new(cache)),
+            view: None,
+            visible: Vec::new(),
+            deferred: Vec::new(),
+            fast_lane: None,
         };
         c.send_quality();
         c
@@ -350,6 +472,8 @@ impl Client {
         self.shown = Vec::new();
         self.lossy = Vec::new();
         self.pending = Vec::new();
+        self.visible = Vec::new();
+        self.deferred = Vec::new();
         self.next_refine = None;
         self.video_repeat = None;
         self.force = true;
@@ -364,7 +488,40 @@ impl Client {
             self.shown = vec![0; g.bytes()];
             self.lossy = vec![None; g.tiles()];
             self.pending = vec![true; g.tiles()];
+            self.deferred = vec![false; g.tiles()];
+            self.update_visible();
         }
+    }
+
+    /// Recompute which tiles are in view; those that changed meanwhile are due now.
+    fn update_visible(&mut self) {
+        let Some(g) = self.geom else { return };
+        self.visible = match self.view {
+            None => vec![true; g.tiles()],
+            Some((x, y, w, h)) => {
+                // One tile of margin, so a small pan shows something current at once.
+                let c0 = (x / TILE).saturating_sub(1);
+                let r0 = (y / TILE).saturating_sub(1);
+                let c1 = ((x + w).div_ceil(TILE) + 1).min(g.cols);
+                let r1 = ((y + h).div_ceil(TILE) + 1).min(g.rows);
+                (0..g.tiles()).map(|t| (c0..c1).contains(&(t % g.cols)) && (r0..r1).contains(&(t / g.cols))).collect()
+            }
+        };
+        for t in 0..g.tiles() {
+            if self.visible[t] && self.deferred.get(t).copied().unwrap_or(false) {
+                self.pending[t] = true;
+            }
+        }
+        self.next_refine = self.next_refine_at();
+    }
+
+    /// When the earliest lossy tile in view is due to be sharpened.
+    fn next_refine_at(&self) -> Option<Instant> {
+        self.lossy.iter().zip(&self.visible).filter(|(_, v)| **v).filter_map(|(l, _)| *l).min().map(|t| t + REFINE_AFTER)
+    }
+
+    fn fast(&self, now: Instant) -> bool {
+        self.fast_lane.is_some_and(|t| now < t)
     }
 
     /// Queue a message without ever blocking the capture thread.
@@ -374,6 +531,9 @@ impl Client {
             Err(TrySendError::Full(_)) => {
                 // Way behind: what it has is unknown now, so start over.
                 self.force = true;
+                if let Some(c) = &mut self.cache {
+                    c.clear(); // saves in the dropped message never happened
+                }
                 false
             }
             Err(TrySendError::Closed(_)) => {
@@ -390,6 +550,8 @@ impl Client {
 
     fn ready(&self) -> bool {
         let max = if self.video_wanted { MAX_IN_FLIGHT_VIDEO } else { MAX_IN_FLIGHT };
+        // Typing: one more frame may be on its way, so the letters don't wait for an ack.
+        let max = max + usize::from(self.fast(Instant::now()));
         self.in_flight < max && !self.dead && !self.paused
     }
 
@@ -726,8 +888,8 @@ fn run(cfg: &Config, rx: &Receiver<Cmd>, waker: &sys::Waker, clients: &mut Vec<C
     loop {
         loop {
             match rx.try_recv() {
-                Ok(Cmd::Join { id, out }) => {
-                    clients.push(Client::new(id, out, cfg));
+                Ok(Cmd::Join { id, out, cache }) => {
+                    clients.push(Client::new(id, out, cache, cfg));
                     ev.cursor = true;
                 }
                 Ok(cmd) => check_geometry |= handle_cmd(cmd, clients, cfg),
@@ -791,7 +953,9 @@ fn run(cfg: &Config, rx: &Receiver<Cmd>, waker: &sys::Waker, clients: &mut Vec<C
         // Grab once for everyone, when someone can take a frame.
         let any_ready = clients.iter().any(|c| c.can_send(now));
         let full_due = cfg.poll || now >= next_safety;
-        if any_ready && now >= next_grab && (ev.damaged || full_due) {
+        // Just after a key press, don't wait for the next frame slot: the typed letter goes now.
+        let typing = clients.iter().any(|c| c.fast(now));
+        if any_ready && (now >= next_grab || (typing && ev.damaged)) && (ev.damaged || full_due) {
             let mask = if full_due {
                 next_safety = now + SAFETY_GRAB;
                 grabber.grab_full()?
@@ -808,19 +972,21 @@ fn run(cfg: &Config, rx: &Receiver<Cmd>, waker: &sys::Waker, clients: &mut Vec<C
             }
         }
 
+        // Where the pointer is, asked at most once per round and only for a big update.
+        let mut pointer_at: Option<Option<(usize, usize)>> = None;
+        let mut pointer = || {
+            *pointer_at.get_or_insert_with(|| {
+                let p = conn.query_pointer(root).ok()?.reply().ok()?;
+                p.same_screen.then_some((p.root_x.max(0) as usize, p.root_y.max(0) as usize))
+            })
+        };
         for c in clients.iter_mut().filter(|c| c.can_send(now)) {
             let started = Instant::now();
             let before = dbg.frames;
             if c.video_wanted {
                 video_update(c, &grabber.frame, g, cfg, now, &mut dbg);
-            } else if let Some(msg) = jpeg_update(c, &grabber.frame, g, cfg, now) {
-                let len = msg_len(&msg);
-                if c.send(msg) {
-                    c.in_flight += 1;
-                    c.sent_at.push_back(now);
-                    dbg.frames += 1;
-                    dbg.bytes += len;
-                }
+            } else {
+                jpeg_update(c, &grabber.frame, g, cfg, now, &mut pointer, &mut dbg);
             }
             if dbg.frames != before {
                 c.last_frame = Some(now);
@@ -849,6 +1015,7 @@ fn run(cfg: &Config, rx: &Receiver<Cmd>, waker: &sys::Waker, clients: &mut Vec<C
             // A data-saver client that just got a frame waits for its next slot.
             let slot = c.next_allowed().unwrap_or(now);
             let grab_at = if ev.damaged || c.pending.iter().any(|&p| p) { next_grab } else { next_safety.max(next_grab) };
+            let grab_at = if c.fast(now) && ev.damaged { now } else { grab_at };
             deadline = deadline.min(grab_at.max(slot));
             let t = if c.video_wanted { c.video_repeat.map(|(t, _)| t) } else { c.next_refine };
             if let Some(t) = t {
@@ -935,12 +1102,33 @@ fn video_failed(c: &mut Client, msg: &str) {
 }
 
 /// Encode what this client is missing as copy operations plus JPEG rectangles.
-fn jpeg_update(c: &mut Client, frame: &[u8], g: Geom, cfg: &Config, now: Instant) -> Option<Message> {
+/// Send one update message to the client and count it as in flight.
+fn emit(c: &mut Client, msg: Message, now: Instant, dbg: &mut DebugStats) {
+    let len = msg_len(&msg);
+    if c.send(msg) {
+        c.in_flight += 1;
+        c.sent_at.push_back(now);
+        dbg.frames += 1;
+        dbg.bytes += len;
+    }
+}
+
+/// Bring the client up to date in JPEG/PNG mode: one message, or two for a big update (the
+/// tiles around the pointer first).
+fn jpeg_update(
+    c: &mut Client,
+    frame: &[u8],
+    g: Geom,
+    cfg: &Config,
+    now: Instant,
+    pointer: &mut dyn FnMut() -> Option<(usize, usize)>,
+    dbg: &mut DebugStats,
+) {
     let force = std::mem::take(&mut c.force);
     let due_refine = c.next_refine.is_some_and(|t| now >= t);
     let any_pending = force || c.pending.iter().any(|&p| p);
     if !any_pending && !due_refine {
-        return None;
+        return;
     }
     let stride = g.stride();
     // Small updates (a blinking cursor, a clock) stay on this thread: waking
@@ -948,12 +1136,24 @@ fn jpeg_update(c: &mut Client, frame: &[u8], g: Geom, cfg: &Config, now: Instant
     let n_pending = if force { g.tiles() } else { c.pending.iter().filter(|&&p| p).count() };
     let shown = &c.shown;
     let pending = &c.pending;
-    let check = |t: usize| force || (pending[t] && tile_differs(frame, shown, stride, g.tile(t)));
-    let mut changed: Vec<bool> = if n_pending > PAR_TILES {
+    let deferred = &c.deferred;
+    // Due: differs from what the client shows (or it was due already). Out of view, a due tile
+    // is not sent but remembered (deferred) until it comes into view.
+    let check = |t: usize| force || (pending[t] && (deferred[t] || tile_differs(frame, shown, stride, g.tile(t))));
+    let due: Vec<bool> = if n_pending > PAR_TILES {
         (0..g.tiles()).into_par_iter().map(check).collect()
     } else {
         (0..g.tiles()).map(check).collect()
     };
+    let mut changed = vec![false; g.tiles()];
+    for t in 0..g.tiles() {
+        if c.visible[t] {
+            changed[t] = due[t];
+            c.deferred[t] = false;
+        } else {
+            c.deferred[t] |= due[t];
+        }
+    }
     c.pending.fill(false);
 
     let mut copies = Vec::new();
@@ -968,24 +1168,97 @@ fn jpeg_update(c: &mut Client, frame: &[u8], g: Geom, cfg: &Config, now: Instant
                     *ch = tile_differs(frame, shown, stride, g.tile(t));
                 }
             });
+            for t in 0..g.tiles() {
+                if changed[t] && !c.visible[t] {
+                    changed[t] = false;
+                    c.deferred[t] = true;
+                }
+            }
         }
     }
     let n_changed = changed.iter().filter(|&&b| b).count();
     if n_changed == 0 && !due_refine && copies.is_empty() {
-        return None;
+        return;
     }
 
-    let (q, hq, half) = (c.q(), cfg.hq_quality, c.saver);
+    // A big update: encode and send the tiles around the pointer on their own first. The
+    // rest follows in a second message, so the area you are working in appears sooner.
+    if n_changed >= SPLIT_MIN_TILES
+        && !c.saver
+        && let Some((px, py)) = pointer()
+    {
+        let (pc, pr) = (px / TILE, py / TILE);
+        let near: Vec<bool> = changed
+            .iter()
+            .enumerate()
+            .map(|(t, &ch)| ch && (t % g.cols).abs_diff(pc) <= NEAR_COLS && (t / g.cols).abs_diff(pr) <= NEAR_ROWS)
+            .collect();
+        let n_near = near.iter().filter(|&&b| b).count();
+        if n_near > 0 && n_near < n_changed {
+            let b = encode_tiles(c, frame, g, &near, now, false, cfg.hq_quality);
+            emit(c, frame_message(&copies, &b), now, dbg);
+            copies.clear();
+            for (ch, n) in changed.iter_mut().zip(&near) {
+                *ch &= !n;
+            }
+        }
+    }
+
+    let b = encode_tiles(c, frame, g, &changed, now, due_refine, cfg.hq_quality);
+    c.next_refine = c.next_refine_at();
+    if copies.is_empty() && b.is_empty() {
+        return;
+    }
+    emit(c, frame_message(&copies, &b), now, dbg);
+}
+
+/// A tile drawn from, or stored into, the client's tile cache.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CacheOp {
+    slot: u16,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+}
+
+/// What one update carries besides copies: new images, tiles from the cache, tiles to keep.
+#[derive(Default)]
+struct Batch {
+    rects: Vec<Rect>,
+    loads: Vec<CacheOp>,
+    saves: Vec<CacheOp>,
+}
+
+impl Batch {
+    fn is_empty(&self) -> bool {
+        self.rects.is_empty() && self.loads.is_empty() && self.saves.is_empty()
+    }
+}
+
+/// One band's result: images, cache hits (slot, tile), and finished tiles to remember (hash, tile).
+type BandOut = (Vec<Rect>, Vec<CacheOp>, Vec<(u128, CacheOp)>);
+
+/// Copy the `changed` tiles into what the client shows and encode them; with `refine`, also
+/// re-send sharp the lossy tiles that have settled.
+fn encode_tiles(c: &mut Client, frame: &[u8], g: Geom, changed: &[bool], now: Instant, refine: bool, hq: u8) -> Batch {
+    let n_changed = changed.iter().filter(|&&b| b).count();
+    let (q, half) = (c.q(), c.saver);
+    // Data saver sends half-size pictures: nothing to keep there.
+    let cache = if half { None } else { c.cache.as_ref() };
+    let visible = &c.visible;
     let band = |(ty, ((band, tiles), changed)): (usize, ((&mut [u8], &mut [Option<Instant>]), &[bool]))| {
-        encode_band(frame, g, ty, band, tiles, changed, now, q, hq, half)
+        let vis = &visible[ty * g.cols..(ty + 1) * g.cols];
+        encode_band(frame, g, ty, band, tiles, changed, vis, cache, now, q, hq, half, refine)
     };
-    let rects: Vec<Rect> = if n_changed > PAR_TILES / 4 || due_refine {
+    let stride = g.stride();
+    let outs: Vec<BandOut> = if n_changed > PAR_TILES / 4 || refine {
         c.shown
             .par_chunks_mut(stride * TILE)
             .zip(c.lossy.par_chunks_mut(g.cols))
             .zip(changed.par_chunks(g.cols))
             .enumerate()
-            .flat_map_iter(band)
+            .map(band)
             .collect()
     } else {
         c.shown
@@ -993,15 +1266,39 @@ fn jpeg_update(c: &mut Client, frame: &[u8], g: Geom, cfg: &Config, now: Instant
             .zip(c.lossy.chunks_mut(g.cols))
             .zip(changed.chunks(g.cols))
             .enumerate()
-            .flat_map(band)
+            .map(band)
             .collect()
     };
-
-    c.next_refine = c.lossy.iter().flatten().min().map(|t| *t + REFINE_AFTER);
-    if copies.is_empty() && rects.is_empty() {
-        return None;
+    let mut b = Batch::default();
+    for (rects, loads, finals) in outs {
+        b.rects.extend(rects);
+        if let Some(cache) = &mut c.cache {
+            for l in &loads {
+                cache.touch(l.slot);
+            }
+            for (h, op) in finals {
+                if let Some(slot) = cache.insert(h) {
+                    b.saves.push(CacheOp { slot, ..op });
+                }
+            }
+        }
+        b.loads.extend(loads);
     }
-    Some(frame_message(&copies, &rects))
+    b
+}
+
+/// What a tile in a band needs.
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Nothing,
+    /// Changed: JPEG at the moving quality, sharpened later.
+    Fast,
+    /// Changed, few colours: lossless PNG, final.
+    Lossless,
+    /// Settled after a lossy send: JPEG at high quality, 4:4:4.
+    Sharp,
+    /// Changed into something the client's tile cache has: draw it from there.
+    Cached,
 }
 
 /// Update one row of tiles in `shown` and encode what the client needs from it.
@@ -1013,32 +1310,56 @@ fn encode_band(
     band: &mut [u8],
     tiles: &mut [Option<Instant>],
     changed: &[bool],
+    visible: &[bool],
+    cache: Option<&TileCache>,
     now: Instant,
     q: u8,
     hq: u8,
     half: bool,
-) -> Vec<Rect> {
+    refine: bool,
+) -> BandOut {
     let stride = g.stride();
     let y0 = ty * TILE;
     let th = TILE.min(g.h - y0);
-    // 0 = nothing, 1 = changed (send fast), 2 = settled (send sharp)
-    let mut action = vec![0u8; g.cols];
+    let mut action = vec![Action::Nothing; g.cols];
+    let (mut loads, mut finals) = (Vec::new(), Vec::new());
+    let op = |slot: u16, tx: usize| CacheOp { slot, x: (tx * TILE) as u16, y: y0 as u16, w: TILE.min(g.w - tx * TILE) as u16, h: th as u16 };
+    let hash = |band: &[u8], tx: usize| tile_hash(band, stride, tx * TILE, 0, TILE.min(g.w - tx * TILE), th);
+    let mut hashes = vec![0u128; g.cols];
     for tx in 0..g.cols {
         if changed[tx] {
             let x0 = tx * TILE * 4;
-            let tw = TILE.min(g.w - tx * TILE) * 4;
+            let tw = TILE.min(g.w - tx * TILE);
             for r in 0..th {
                 let o = r * stride + x0;
-                band[o..o + tw].copy_from_slice(&frame[y0 * stride + o..][..tw]);
+                band[o..o + tw * 4].copy_from_slice(&frame[y0 * stride + o..][..tw * 4]);
             }
-            tiles[tx] = Some(now);
-            action[tx] = 1;
-        } else if tiles[tx].is_some_and(|t| now - t >= REFINE_AFTER) {
+            if let Some(cache) = cache {
+                hashes[tx] = hash(band, tx);
+                if let Some(slot) = cache.get(hashes[tx]) {
+                    tiles[tx] = None;
+                    action[tx] = Action::Cached;
+                    loads.push(op(slot, tx));
+                    continue;
+                }
+            }
+            // Data saver halves the picture, which blends colours: JPEG only there.
+            if !half && codec::palette(band, stride, tx * TILE, tw, th, FEW_COLOURS).is_some() {
+                tiles[tx] = None;
+                action[tx] = Action::Lossless;
+            } else {
+                tiles[tx] = Some(now);
+                action[tx] = Action::Fast;
+            }
+        } else if refine && visible[tx] && tiles[tx].is_some_and(|t| now - t >= REFINE_AFTER) {
             tiles[tx] = None;
-            action[tx] = 2;
+            action[tx] = Action::Sharp;
+            if cache.is_some() {
+                hashes[tx] = hash(band, tx);
+            }
         }
     }
-    // Merge runs of neighbouring tiles with the same action into one JPEG.
+    // Merge runs of neighbouring tiles with the same action into one image.
     let mut rects = Vec::new();
     let mut tx = 0;
     while tx < g.cols {
@@ -1047,17 +1368,49 @@ fn encode_band(
         while tx < g.cols && action[tx] == a {
             tx += 1;
         }
-        if a == 0 {
-            continue;
-        }
         let px = start * TILE;
         let pw = (tx * TILE).min(g.w) - px;
-        let quality = if a == 1 { q } else { hq };
-        if let Some(jpeg) = encode_jpeg(band, stride, px, pw, th, quality, a == 2, half) {
-            rects.push(Rect { x: px as u16, y: y0 as u16, w: pw as u16, h: th as u16, jpeg });
+        // Tiles the client ends up with for good (lossless or sharpened) go into its cache.
+        let mut keep = |tiles: &[Option<Instant>]| {
+            if cache.is_some() {
+                for t in start..tx {
+                    if tiles[t].is_none() {
+                        finals.push((hashes[t], op(0, t)));
+                    }
+                }
+            }
+        };
+        let data = match a {
+            Action::Nothing | Action::Cached => continue,
+            Action::Fast => encode_jpeg(band, stride, px, pw, th, q, false, half),
+            Action::Sharp => encode_jpeg(band, stride, px, pw, th, hq, true, half),
+            Action::Lossless => {
+                // Each tile has few colours, but the run together may have up to 256.
+                let png = codec::palette(band, stride, px, pw, th, 256).and_then(|pal| codec::png_indexed(band, stride, px, pw, th, &pal).ok());
+                match png {
+                    Some(png) if png.len() <= PNG_BUDGET * (tx - start) => Some(png),
+                    png => {
+                        // Large as PNG: JPEG may do better (then it is lossy and sharpened later).
+                        let jpeg = encode_jpeg(band, stride, px, pw, th, q, false, half);
+                        match (png, jpeg) {
+                            (Some(p), Some(j)) if p.len() <= j.len() => Some(p),
+                            (_, j) => {
+                                tiles[start..tx].fill(Some(now));
+                                j
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(data) = data {
+            if a != Action::Fast {
+                keep(tiles);
+            }
+            rects.push(Rect { x: px as u16, y: y0 as u16, w: pw as u16, h: th as u16, data });
         }
     }
-    rects
+    (rects, loads, finals)
 }
 
 fn tile_differs(a: &[u8], b: &[u8], stride: usize, (x, y, w, h): (usize, usize, usize, usize)) -> bool {
@@ -1067,17 +1420,17 @@ fn tile_differs(a: &[u8], b: &[u8], stride: usize, (x, y, w, h): (usize, usize, 
     })
 }
 
-/// One encoded rectangle of the screen.
+/// One encoded rectangle of the screen (JPEG or PNG; the browser tells them apart).
 struct Rect {
     x: u16,
     y: u16,
     w: u16,
     h: u16,
-    jpeg: Vec<u8>,
+    data: Vec<u8>,
 }
 
 thread_local! {
-    /// Per-thread scratch for the pixels of one rectangle, reused across frames.
+    /// Per-thread scratch for the pixels of a half-size rectangle, reused across frames.
     static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -1085,10 +1438,10 @@ thread_local! {
 /// (2×2 averages); the rectangle keeps its full size in the message and the browser scales it.
 #[allow(clippy::too_many_arguments)]
 fn encode_jpeg(band: &[u8], stride: usize, x: usize, w: usize, h: usize, quality: u8, sharp: bool, half: bool) -> Option<Vec<u8>> {
-    SCRATCH.with(|s| {
-        let mut px = s.borrow_mut();
-        px.clear();
-        let (w, h) = if half {
+    let r = if half {
+        SCRATCH.with(|s| {
+            let mut px = s.borrow_mut();
+            px.clear();
             let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
             for r in 0..hh {
                 let (r0, r1) = (2 * r, (2 * r + 1).min(h - 1));
@@ -1101,25 +1454,13 @@ fn encode_jpeg(band: &[u8], stride: usize, x: usize, w: usize, h: usize, quality
                     }
                 }
             }
-            (hw, hh)
-        } else {
-            for r in 0..h {
-                px.extend_from_slice(&band[r * stride + x * 4..][..w * 4]);
-            }
-            (w, h)
-        };
-        let mut out = Vec::with_capacity(w * h / 3);
-        let mut enc = Encoder::new(&mut out, quality);
-        enc.set_sampling_factor(if sharp { SamplingFactor::F_1_1 } else { SamplingFactor::F_2_2 });
-        // Bgra ignores the 4th byte, which is padding in an X ZPixmap.
-        match enc.encode(&px, w as u16, h as u16, ColorType::Bgra) {
-            Ok(()) => Some(out),
-            Err(e) => {
-                eprintln!("jpeg encode failed ({w}x{h}): {e}");
-                None
-            }
-        }
-    })
+            codec::jpeg(&px, hw, hh, hw * 4, codec::Layout::Bgrx, quality, sharp)
+        })
+    } else {
+        // Straight from the band: libjpeg-turbo takes a row pitch, so no copy is needed.
+        codec::jpeg(&band[x * 4..], w, h, stride, codec::Layout::Bgrx, quality, sharp)
+    };
+    r.map_err(|e| eprintln!("jpeg encode failed ({w}x{h}): {e:#}")).ok()
 }
 
 fn r_px(band: &[u8], stride: usize, x: usize, r: usize, c: usize) -> [u8; 4] {
@@ -1127,9 +1468,12 @@ fn r_px(band: &[u8], stride: usize, x: usize, r: usize, c: usize) -> [u8; 4] {
     [band[o], band[o + 1], band[o + 2], band[o + 3]]
 }
 
-/// Frame message: [1] [u16 copies] {sx sy w h dx dy}* [u16 rects] {x y w h u32-len jpeg}*
-fn frame_message(copies: &[scroll::Shift], rects: &[Rect]) -> Message {
-    let size = 5 + copies.len() * 12 + rects.iter().map(|r| 12 + r.jpeg.len()).sum::<usize>();
+/// Frame message: [1] [u16 copies] {sx sy w h dx dy}* [u16 rects] {x y w h u32-len image}*
+/// then, when the client has a tile cache: [u16 loads] {slot x y w h}* [u16 saves] {slot x y w h}*.
+/// The browser applies them in that order: copies, images, tiles from the cache, tiles to keep.
+fn frame_message(copies: &[scroll::Shift], b: &Batch) -> Message {
+    let rects = &b.rects;
+    let size = 9 + copies.len() * 12 + rects.iter().map(|r| 12 + r.data.len()).sum::<usize>() + (b.loads.len() + b.saves.len()) * 10;
     let mut buf = Vec::with_capacity(size);
     buf.push(MSG_FRAME);
     buf.extend_from_slice(&(copies.len() as u16).to_le_bytes());
@@ -1143,8 +1487,18 @@ fn frame_message(copies: &[scroll::Shift], rects: &[Rect]) -> Message {
         for v in [r.x, r.y, r.w, r.h] {
             buf.extend_from_slice(&v.to_le_bytes());
         }
-        buf.extend_from_slice(&(r.jpeg.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&r.jpeg);
+        buf.extend_from_slice(&(r.data.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&r.data);
+    }
+    if !b.loads.is_empty() || !b.saves.is_empty() {
+        for list in [&b.loads, &b.saves] {
+            buf.extend_from_slice(&(list.len() as u16).to_le_bytes());
+            for o in list.iter() {
+                for v in [o.slot, o.x, o.y, o.w, o.h] {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
     }
     Message::Binary(buf.into())
 }
@@ -1431,17 +1785,20 @@ mod bench {
     fn run(no_scroll: bool) -> (f64, usize) {
         let g = Geom::new(1920, 1080);
         let cfg = Config { fps: 30, quality: 70, hq_quality: 90, poll: false, no_scroll };
-        let (tx, _rx) = tokio::sync::mpsc::channel(4);
-        let mut c = Client::new(1, tx, &cfg);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let mut c = Client::new(1, tx, 0, &cfg);
         c.ensure_geom(g);
         let frames: Vec<Vec<u8>> = (0..31).map(|i| page(g, i * 36)).collect();
         let now = Instant::now();
-        jpeg_update(&mut c, &frames[0], g, &cfg, now);
+        let mut dbg = DebugStats::default();
+        jpeg_update(&mut c, &frames[0], g, &cfg, now, &mut || None, &mut dbg);
+        while rx.try_recv().is_ok() {}
         let (t0, mut bytes) = (cpu_secs(), 0);
         for f in &frames[1..] {
             c.pending.fill(true);
-            if let Some(Message::Binary(b)) = jpeg_update(&mut c, f, g, &cfg, now) {
-                bytes += b.len();
+            jpeg_update(&mut c, f, g, &cfg, now, &mut || None, &mut dbg);
+            while let Ok(m) = rx.try_recv() {
+                bytes += msg_len(&m);
             }
         }
         (cpu_secs() - t0, bytes)
@@ -1453,5 +1810,210 @@ mod bench {
         let (t1, b1) = run(true);
         let (t2, b2) = run(false);
         eprintln!("30 scrolled frames: JPEG only {:.0} ms CPU, {} KB;  with scroll detection {:.0} ms CPU, {} KB", t1 * 1e3, b1 / 1024, t2 * 1e3, b2 / 1024);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Parse a frame message into (copies, [(x, y, w, h, is_png)]).
+    fn parse(m: &Message) -> (usize, Vec<(u16, u16, u16, u16, bool)>) {
+        let Message::Binary(b) = m else { panic!("not binary") };
+        assert_eq!(b[0], MSG_FRAME);
+        let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+        let nc = u16_at(1) as usize;
+        let mut off = 3 + nc * 12;
+        let n = u16_at(off) as usize;
+        off += 2;
+        let mut rects = Vec::new();
+        for _ in 0..n {
+            let (x, y, w, h) = (u16_at(off), u16_at(off + 2), u16_at(off + 4), u16_at(off + 6));
+            let len = u32::from_le_bytes([b[off + 8], b[off + 9], b[off + 10], b[off + 11]]) as usize;
+            rects.push((x, y, w, h, b[off + 12..].starts_with(b"\x89PNG")));
+            off += 12 + len;
+        }
+        (nc, rects)
+    }
+
+    /// Tile-cache operations of a frame message: (loads, saves) as (slot, x, y).
+    fn cache_ops(m: &Message) -> (Vec<(u16, u16, u16)>, Vec<(u16, u16, u16)>) {
+        let Message::Binary(b) = m else { panic!("not binary") };
+        let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+        let mut off = 3 + u16_at(1) as usize * 12;
+        let n = u16_at(off) as usize;
+        off += 2;
+        for _ in 0..n {
+            off += 12 + u32::from_le_bytes([b[off + 8], b[off + 9], b[off + 10], b[off + 11]]) as usize;
+        }
+        let mut lists = (Vec::new(), Vec::new());
+        if off < b.len() {
+            for list in [&mut lists.0, &mut lists.1] {
+                let n = u16_at(off) as usize;
+                off += 2;
+                for _ in 0..n {
+                    list.push((u16_at(off), u16_at(off + 2), u16_at(off + 4)));
+                    off += 10;
+                }
+            }
+        }
+        assert_eq!(off, b.len());
+        lists
+    }
+
+    /// A frame of `g` with two-colour stripes whose pattern depends on `seed` and the tile.
+    fn text_frame(g: Geom, seed: usize) -> Vec<u8> {
+        let mut f = vec![0u8; g.bytes()];
+        for y in 0..g.h {
+            for x in 0..g.w {
+                let o = (y * g.w + x) * 4;
+                let on = (x / (2 + (x / TILE + seed) % 5) + y / 3 + seed) % 3 == 0;
+                f[o..o + 3].copy_from_slice(if on { &[240, 240, 240] } else { &[20, 20, 30] });
+            }
+        }
+        f
+    }
+
+    fn setup(g: Geom) -> (Client, tokio::sync::mpsc::Receiver<Message>, Config) {
+        let cfg = Config { fps: 30, quality: 70, hq_quality: 90, poll: false, no_scroll: true };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let mut c = Client::new(1, tx, 0, &cfg);
+        c.ensure_geom(g);
+        while rx.try_recv().is_ok() {}
+        (c, rx, cfg)
+    }
+
+    #[test]
+    fn few_colours_go_lossless_and_photos_go_jpeg() {
+        let g = Geom::new(256, 64);
+        // Left half: two-colour "text"; right half: a smooth gradient.
+        let mut f = vec![0u8; g.bytes()];
+        for y in 0..64 {
+            for x in 0..256 {
+                let o = (y * 256 + x) * 4;
+                let px = if x < 128 { if (x / 3 + y / 5) % 4 == 0 { [230, 230, 230] } else { [30, 30, 30] } } else { [(x * 2) as u8, (y * 4) as u8, (x + y) as u8] };
+                f[o..o + 3].copy_from_slice(&px);
+            }
+        }
+        let (mut c, mut rx, cfg) = setup(g);
+        jpeg_update(&mut c, &f, g, &cfg, Instant::now(), &mut || None, &mut DebugStats::default());
+        let (_, rects) = parse(&rx.try_recv().unwrap());
+        assert_eq!(rects, vec![(0, 0, 128, 64, true), (128, 0, 128, 64, false)]);
+        // Only the JPEG half waits to be sharpened.
+        assert_eq!(c.lossy.iter().map(Option::is_some).collect::<Vec<_>>(), vec![false, false, true, true]);
+        // Lossless means the client now has exactly the frame there.
+        assert!(!tile_differs(&f, &c.shown, g.stride(), g.tile(0)));
+    }
+
+    #[test]
+    fn big_updates_send_the_pointer_area_first() {
+        let g = Geom::new(1920, 1088);
+        let f: Vec<u8> = (0..g.bytes()).map(|i| (i * 7 % 251) as u8).collect();
+        let (mut c, mut rx, cfg) = setup(g);
+        let mut dbg = DebugStats::default();
+        jpeg_update(&mut c, &f, g, &cfg, Instant::now(), &mut || Some((1000, 500)), &mut dbg);
+        let (_, first) = parse(&rx.try_recv().unwrap());
+        let (_, second) = parse(&rx.try_recv().unwrap());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(c.in_flight, 2);
+        // First: the 9x7 tiles around (1000, 500) = tile (15, 7), one rect per band row.
+        let covered: usize = first.iter().map(|r| r.2 as usize * r.3 as usize).sum();
+        assert_eq!(covered, 9 * 64 * 7 * 64);
+        assert!(first.iter().all(|r| (11 * 64..=19 * 64).contains(&(r.0 as usize)) && (4 * 64..=10 * 64).contains(&(r.1 as usize))));
+        let total: usize = second.iter().map(|r| r.2 as usize * r.3 as usize).sum::<usize>() + covered;
+        assert_eq!(total, 1920 * 1088);
+        // Small updates stay one message.
+        let mut f2 = f.clone();
+        f2[0] ^= 0xFF;
+        c.pending.fill(true);
+        jpeg_update(&mut c, &f2, g, &cfg, Instant::now(), &mut || Some((1000, 500)), &mut dbg);
+        assert_eq!(parse(&rx.try_recv().unwrap()).1.len(), 1);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn tiles_seen_before_come_from_the_cache() {
+        let g = Geom::new(256, 64);
+        let (a, b) = (text_frame(g, 0), text_frame(g, 1));
+        let (mut c, mut rx, cfg) = setup(g);
+        c.cache = Some(TileCache::new(16));
+        let mut dbg = DebugStats::default();
+        let mut update = |c: &mut Client, f: &[u8]| {
+            c.pending.fill(true);
+            c.in_flight = 0;
+            jpeg_update(c, f, g, &cfg, Instant::now(), &mut || None, &mut dbg);
+            rx.try_recv().unwrap()
+        };
+        // First time: lossless images, and every tile is kept.
+        let m = update(&mut c, &a);
+        assert!(parse(&m).1.iter().all(|r| r.4));
+        let (loads, saves) = cache_ops(&m);
+        assert!(loads.is_empty());
+        assert_eq!(saves.iter().map(|s| s.1).collect::<Vec<_>>(), vec![0, 64, 128, 192]);
+        update(&mut c, &b);
+        // Back to the first picture: no images at all, four tiles from the cache.
+        let m = update(&mut c, &a);
+        assert!(parse(&m).1.is_empty());
+        let (loads, saves) = cache_ops(&m);
+        assert_eq!(loads.len(), 4);
+        assert!(saves.is_empty());
+        assert!(!tile_differs(&a, &c.shown, g.stride(), (0, 0, 256, 64)));
+        // A full cache drops the least recently used tile.
+        let mut small = TileCache::new(2);
+        assert_eq!((small.insert(1), small.insert(2), small.insert(1)), (Some(0), Some(1), None));
+        assert_eq!(small.insert(3), Some(1));
+        assert_eq!((small.get(2), small.get(1), small.get(3)), (None, Some(0), Some(1)));
+    }
+
+    #[test]
+    fn out_of_view_tiles_wait_until_seen() {
+        let g = Geom::new(512, 64);
+        let f = text_frame(g, 2);
+        let (mut c, mut rx, cfg) = setup(g);
+        c.view = Some((0, 0, 60, 60));
+        c.update_visible();
+        jpeg_update(&mut c, &f, g, &cfg, Instant::now(), &mut || None, &mut DebugStats::default());
+        // The view's tile plus one tile of margin.
+        let covered: u16 = parse(&rx.try_recv().unwrap()).1.iter().map(|r| r.2).sum();
+        assert_eq!(covered, 128);
+        assert_eq!(c.deferred.iter().filter(|&&d| d).count(), 6);
+        // Nothing else to do while the view stays: no busy loop.
+        assert!(!c.pending.iter().any(|&p| p) && c.next_refine.is_none());
+        // Once the rest is sent, a full re-grab that finds nothing new defers nothing.
+        c.view = None;
+        c.update_visible();
+        c.in_flight = 0;
+        jpeg_update(&mut c, &f, g, &cfg, Instant::now(), &mut || None, &mut DebugStats::default());
+        rx.try_recv().unwrap();
+        c.view = Some((0, 0, 60, 60));
+        c.update_visible();
+        c.pending.fill(true);
+        jpeg_update(&mut c, &f, g, &cfg, Instant::now(), &mut || None, &mut DebugStats::default());
+        assert!(rx.try_recv().is_err() && !c.deferred.iter().any(|&d| d));
+        let mut f = f;
+        f[(10 * g.w + 300) * 4] ^= 0xFF; // out of view
+        c.pending.fill(true);
+        jpeg_update(&mut c, &f, g, &cfg, Instant::now(), &mut || None, &mut DebugStats::default());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(c.deferred.iter().filter(|&&d| d).count(), 1);
+        // Zooming out sends what changed meanwhile: that one tile.
+        c.view = None;
+        c.update_visible();
+        c.in_flight = 0;
+        jpeg_update(&mut c, &f, g, &cfg, Instant::now(), &mut || None, &mut DebugStats::default());
+        let covered: u16 = parse(&rx.try_recv().unwrap()).1.iter().map(|r| r.2).sum();
+        assert_eq!(covered, 64);
+        assert!(!tile_differs(&f, &c.shown, g.stride(), (0, 0, 512, 64)));
+    }
+
+    #[test]
+    fn typing_allows_one_more_frame() {
+        let (mut c, _rx, _) = setup(Geom::new(64, 64));
+        c.in_flight = MAX_IN_FLIGHT;
+        assert!(!c.ready());
+        c.fast_lane = Some(Instant::now() + FAST_LANE);
+        assert!(c.ready());
+        c.in_flight += 1;
+        assert!(!c.ready());
     }
 }

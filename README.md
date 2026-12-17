@@ -30,12 +30,15 @@ over an SSH tunnel at home, or over Tailscale from anywhere, including your phon
 
 |  |  |
 |---|---|
-| ⚡ **Only sends what changed** | XDamage tells it which areas changed. It grabs only those over shared memory, diffs 64×64 tiles and JPEG-encodes just the changes. Scrolling is detected and sent as "move these pixels". |
-| 🔍 **Sharp text** | Areas that stop changing are re-sent once at high quality with full colour (4:4:4). |
+| ⚡ **Only sends what changed** | XDamage tells it which areas changed. It grabs only those over shared memory, diffs 64×64 tiles and encodes just the changes with libjpeg-turbo. Scrolling is detected and sent as "move these pixels". In a big update, the area around your pointer goes first. |
+| 🧠 **Tile memory** | The browser keeps finished tiles. A window or workspace you switch back to is drawn from there: "tile 812 goes here" instead of a new picture. |
+| 🔭 **Sends what you see** | Zoomed in on a phone, only the visible part (plus a margin) is sent; the rest follows when you pan or zoom out. |
+| ⌨️ **Typing fast lane** | Right after a key press, the change is grabbed and sent at once, without waiting for the next frame slot or for an acknowledgement. |
+| 🔍 **Sharp text** | Tiles with few colours (text on a plain background, menus, icons) go out as lossless PNG: sharp at once and usually several times smaller. Other areas that stop changing are re-sent once at high quality with full colour (4:4:4). |
 | 🎬 **GPU video mode** | H.264 from NVENC (x264 fallback), decoded in the browser with WebCodecs. Use it for video and fast motion. |
 | 📶 **Adapts to the network** | Auto quality follows the measured round trip. At most two frames are in flight, so a slow link drops frames instead of building up lag. |
 | 🔊 **Sound** | Desktop audio as Opus, played with a ~60 ms jitter buffer. |
-| 📋 **Clipboard** | Two-way, including large copies (X11 INCR). |
+| 📋 **Clipboard** | Two-way, including large copies (X11 INCR), plus a history of recent copies from either side (kept in memory only). |
 | 📁 **Files** | Drop files on the window to upload them. Download from `~/Downloads`. |
 | 📈 **Monitor** | CPU, GPU, memory, temperatures, power, network and disk graphs, plus top processes and overheating warnings. |
 | 🖥️ **Resolution** | Switch modes or match your window. The original mode comes back when everyone leaves. |
@@ -52,6 +55,16 @@ over an SSH tunnel at home, or over Tailscale from anywhere, including your phon
 | 🪶 **Data saver** | Half resolution at up to 12 fps: about 4–6× less data on mobile data. The picture pauses while the app is in the background. |
 | 🔔 **Phone alerts** | Through Spark Deck's notifications: memory almost full, a program killed for lack of memory, a process you picked has ended, a new device on the desktop, the Spark is back after a reboot. With buttons: *Stop it*, *Open desktop*, *Ignore 1 h*. |
 | 📲 **Installable** | Works as a PWA, and the server generates Mac and Windows launchers. |
+| 🩺 **Desktop Doctor** | Notices GNOME's "Oh no! Something has gone wrong" screen, or a Spark stuck at the login screen, and restarts the desktop: from an alert button, from the page, or by itself. |
+| 🖥️ **Monitor input** | Hand the shared monitor to your PC or Mac from the page (DDC/CI), and back. |
+| 📤 **Send to Spark** | Share a link or a file from your phone's share menu, or drop a link on the window: it opens in the Spark's browser, lands on its clipboard, or goes to Downloads. |
+| 🔎 **Command search** | Press Shift twice (or 🔍) and type: every action, mode and shortcut by name. |
+| 🆘 **Rescue shell** | A terminal on the Spark right in the page, for when the desktop itself is stuck and there's no SSH app at hand. |
+| 🪟 **Pop-out** | The screen, or one area of it (a training log), in a small window that stays on top of your other apps. Click it to come back. |
+| 🎯 **Follow a window** | On the phone, tap a window: the view frames it and keeps it framed while it moves or resizes. |
+| 🔁 **Pick up where you left off** | Open the phone after working at the computer: it takes control and opens zoomed on the window you were using. |
+| 📷 **Pair by QR code** | *⋯ › Pair a phone* shows a QR code; scanning it signs the phone in once, within 5 minutes. No token to copy. |
+| 👆 **App icon shortcuts** | Long-press the installed app: *Unlock*, *Screenshot*, *Restart desktop*, *Monitor: PC*. |
 | 💤 **Free when idle** | With nobody connected, it uses 0% CPU and frees its frame buffers. |
 
 ## Screenshots
@@ -86,7 +99,7 @@ over an SSH tunnel at home, or over Tailscale from anywhere, including your phon
 flowchart LR
     subgraph Spark["Linux box (X11)"]
         X[X server] -- XDamage + MIT-SHM --> C[capture thread]
-        C -- changed tiles --> J[JPEG encoder]
+        C -- changed tiles --> J[JPEG libjpeg-turbo / PNG]
         C -- scroll --> S[copy rects]
         C -- video mode --> V[ffmpeg NVENC]
         P[PipeWire] --> A[ffmpeg Opus]
@@ -94,12 +107,13 @@ flowchart LR
         I[XTEST input] --> X
         J & S & V & A --> W[axum WebSocket :7070]
     end
-    W == SSH tunnel ==> B["Browser<br/>canvas · WebCodecs · Web Audio"]
+    W == SSH tunnel ==> B["Browser<br/>canvas in a worker · WebCodecs · Web Audio"]
     B -- mouse / keys / acks --> W
     W --> I
 ```
 
-The browser acknowledges each frame after drawing it. That gives the server
+The browser draws in a Web Worker (OffscreenCanvas), so a busy page never
+holds up the picture, and acknowledges each frame after drawing it. That gives the server
 its round-trip measurement, which drives auto quality and flow control.
 
 ### Measured on a DGX Spark (1920×1080)
@@ -107,7 +121,10 @@ its round-trip measurement, which drives auto quality and flow control.
 | Scenario | Result |
 |---|---|
 | Scrolling terminal output, live screen | **14 KB** sent, vs 1.9 MB with plain tile diffing |
-| Scroll benchmark, 30 frames | **19× less data** and **39% less CPU** than JPEG-only |
+| Scroll benchmark, 30 frames | **300 KB** with scroll detection and lossless text tiles (1.2 MB before them) |
+| Encoding every tile of a full screen | **5.6 ms** with libjpeg-turbo, vs 10.3 ms with the earlier pure-Rust encoder |
+| Text tiles of a code editor | **43 KB** lossless, vs 241 KB for a JPEG plus its sharp re-send |
+| A 700×320 window closed and opened again | about **60 KB** the first time; then **under 1 KB** each way, from tile memory |
 | Blinking cursor | a few KB/s |
 | Nobody connected | 0% CPU, ~23 MB RAM |
 | Video mode | 6–10 ms to encode each frame on NVENC |
@@ -184,6 +201,10 @@ On a phone the toolbar moves to the bottom as tabs: **Desktop · Monitor ·
 Files · Keyboard · Keys · More**. Monitor and Files fill the screen, and
 the picture pauses while you're on them, so the dashboard uses almost no data.
 Swipe a sheet down to close it.
+
+Installed, the app is also in the phone's **share menu**: share a web page to
+*spark-monitor* to open it on the Spark (or put it on its clipboard), and
+share files to put them in `~/Downloads`.
 
 | Gesture | Trackpad mode (default) | Tap mode |
 |---|---|---|
@@ -349,6 +370,40 @@ always treats the HDMI output as connected to that monitor, cable or not, and
 the desktop stays at its resolution. HDMI sound stays available, so
 spark-monitor's audio keeps working. `./headless-display.sh off` undoes it.
 
+### Monitor input
+
+With the cable left in, hand the monitor to another computer from the page:
+*Spark tab › Monitor* (or *More › Monitor input*). It lists the monitor's
+inputs over DDC/CI (`ddcutil`); name each one once (Spark, PC, Mac) and tap
+*Show*. DDC/CI has to be on in the monitor's menu. Together with
+`./headless-display.sh on`, the Spark's desktop stays up while the monitor
+shows your PC.
+
+### Desktop Doctor
+
+Run once, on the Spark: `./doctor.sh on` (it asks for your password). It
+lets your user restart the login screen, and nothing else, without a
+password, and starts a small always-on helper.
+
+- **GNOME crashed** ("Oh no! Something has gone wrong"): the page shows a
+  *Restart desktop* button and your phone gets an alert with one. Nobody
+  pressed it after 3 minutes? It restarts by itself (a switch in the Spark tab).
+- **Stuck at the login screen** although automatic login is on: the helper
+  restarts the login screen after a minute, which logs in again. At most twice
+  an hour; then it tells your phone and leaves it alone.
+
+Restarting closes the apps open on the desktop. SSH, tmux and services keep
+running. `./doctor.sh off` removes it.
+
+### Rescue shell
+
+*⋯ › Rescue shell* (or *Open a shell* on the crash banner) opens your login
+shell on the Spark in the page, with Esc, Tab, Ctrl and arrow keys on a phone.
+It works while spark-monitor runs, also when GNOME has crashed or the picture
+is frozen. At the login screen (no desktop session) spark-monitor itself isn't
+running; Desktop Doctor handles that case. Closing the terminal hangs it up.
+Turn it off in the Spark tab.
+
 ## Using it
 
 | Control | What it does |
@@ -357,13 +412,22 @@ spark-monitor's audio keeps working. `./headless-display.sh off` undoes it.
 | 🔈 | Turns desktop sound on or off. |
 | **Keys ▾** | Your shortcuts (editable), plus keys your own computer would catch: Super, Alt+Tab, Alt+F4, Ctrl+Alt+T, Super+L, PrtSc, F11, Esc, Ctrl+Alt+Del. |
 | 📈 / 📁 | Opens the Monitor or Files panel. |
-| **⋯** | Phone mode, phone screen, *Tell me when…*, replay, data saver, resolution, clipboard buttons, lossless PNG screenshot, redraw, install as app, launchers. |
+| **⋯** | Phone mode, phone screen, *Tell me when…*, replay, monitor input, follow a window, pop-out, rescue shell, data saver, resolution, clipboard buttons, lossless PNG screenshot, redraw, pair a phone, install as app, launchers. |
+| ⧉ **Pop-out** | The screen in a small always-on-top window (Chrome and Edge). *⋯ › Pop out an area…* shows just a part of it. |
 | **Fit / 1:1** | Scales the screen to the window, or shows actual pixels. |
+| 🔍 or **Shift Shift** | Search every command by name: *sound*, *lock*, *phone mode*, *monitor PC*, your shortcuts… |
+| **Drop a link** | Offers to open it in the Spark's browser, put it on the Spark's clipboard, or type it. |
 | ⛶ **Fullscreen** | Hides the toolbar until you touch the top edge. Chrome and Edge also send shortcuts like Ctrl+W to the Linux box. |
 
 Keys are sent by physical position, and the Linux keyboard layout decides which
 character you get. On a Mac, **Cmd acts as Ctrl** (a More-menu option), so
 ⌘C, ⌘V and ⌘T do what you expect.
+
+## Third-party code
+
+The rescue shell's terminal is [xterm.js](https://xtermjs.org) 6.0 (MIT,
+`web/vendor/`, license in `web/vendor/LICENSE.xterm`), built into the binary and
+loaded only when a shell is opened.
 
 ## Options
 
@@ -380,6 +444,7 @@ character you get. On a Mac, **Cmd acts as Ctrl** (a More-menu option), so
                    with --force, even when the Spark has been up a while
 --rotate-token     Make a new access token: every browser and phone signs
                    in again (Spark Deck picks it up by itself)
+--doctor           Desktop Doctor's always-on helper (doctor.sh starts it)
 ```
 
 Set `SPARK_MONITOR_DEBUG=1` for per-second damage, grab, frame, bandwidth and
@@ -405,6 +470,10 @@ encode-time counters. Logs: `journalctl --user -u spark-monitor -f`.
   on a change of controller, and on shutdown.
 - **Recovery:** if capture fails or crashes, viewers see the error and capture
   restarts by itself.
+- **Rescue shell:** your own user's shell, the same reach a signed-in device
+  already has through the keyboard. It can be switched off in the Spark tab,
+  opening and closing it is logged with the device's name, and closing the
+  page hangs it up (whatever ignores that is ended 3 s later). At most 4 at once.
 - **Files:** uploads appear only once complete and never overwrite an existing
   file. Downloads are limited to the Downloads folder.
 - **Screen settings:** resolution and phone mode keep the originals in
@@ -414,11 +483,14 @@ encode-time counters. Logs: `journalctl --user -u spark-monitor -f`.
 
 ## Notes
 
-- **No monitor attached:** the NVIDIA driver may not keep a usable screen.
-  A cheap HDMI dummy plug makes that reliable.
+- **No monitor attached:** run `./headless-display.sh on` (see *Without a
+  monitor*). A cheap HDMI dummy plug works too.
 - **Tests:** `make test` runs the unit tests; `make test-e2e` runs a real
   server on a virtual screen, driven by headless Chrome (sign-in, viewers,
-  lock, watches, replay, the phone screen and the Spark Deck bridge), with
+  lock, watches, replay, the phone screen, the Spark Deck bridge, the picture
+  pixel for pixel, Desktop Doctor, monitor input, sharing, search, the
+  clipboard history, tile memory, the visible area, handoff, following a
+  window, the rescue shell, QR pairing, app shortcuts and the pop-out), with
   stand-ins so the real desktop is never touched.
   `cargo test --release -- --ignored --nocapture` runs the scroll benchmark.
 - **Connection log:** `journalctl --user -u spark-monitor` marks connections

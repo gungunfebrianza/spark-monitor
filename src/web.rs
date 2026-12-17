@@ -25,7 +25,7 @@ use x11rb::{
 };
 
 use crate::{
-    App,
+    App, doctor, monitor, shell, windows,
     auth::{Ticket, Who},
     grab::Grabber,
     guard,
@@ -328,11 +328,25 @@ start \"\" \"http://localhost:%PORT%/\"\r
 // ---------- installable app (PWA) ----------
 
 pub const SERVICE_WORKER: &str = "\
-// Minimal service worker: makes the page installable. Everything is live, so
-// nothing is cached.
+// Service worker: makes the page installable, and catches \"Share\" from the phone's share menu
+// (the manifest's share_target posts to /share). Everything else is live: nothing is cached.
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
-self.addEventListener('fetch', () => {});
+self.addEventListener('fetch', (e) => {
+  const u = new URL(e.request.url);
+  if (e.request.method === 'POST' && u.pathname === '/share') e.respondWith(share(e.request));
+});
+// The shared link, text or files wait in a cache until the page (signed in) sends them on.
+async function share(req) {
+  const f = await req.formData();
+  const c = await caches.open('sm-share');
+  for (const k of await c.keys()) await c.delete(k);
+  const files = f.getAll('files').filter((x) => typeof x === 'object' && x.size !== undefined);
+  const meta = { title: f.get('title') || '', text: f.get('text') || '', url: f.get('url') || '', files: files.map((x) => x.name || 'shared file'), at: Date.now() };
+  await c.put('/share-inbox', new Response(JSON.stringify(meta)));
+  for (let i = 0; i < files.length; i++) await c.put('/share-inbox/' + i, new Response(files[i]));
+  return Response.redirect('/#share', 303);
+}
 ";
 
 pub fn manifest() -> String {
@@ -347,6 +361,15 @@ pub fn manifest() -> String {
         "orientation": "any",
         "background_color": "#0b0d10",
         "theme_color": "#14171c",
+        // \"Share\" from the phone's share menu: a link opens on the Spark, files go to Downloads.
+        "share_target": {
+            "action": "/share",
+            "method": "POST",
+            "enctype": "multipart/form-data",
+            "params": { "title": "title", "text": "text", "url": "url", "files": [{ "name": "files", "accept": ["*/*"] }] }
+        },
+        // Long-press the app icon: these, without opening the whole page first.
+        "shortcuts": shortcuts(),
         "icons": [
             { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
             { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" },
@@ -354,6 +377,22 @@ pub fn manifest() -> String {
         ]
     })
     .to_string()
+}
+
+/// The app icon's shortcuts: open the page at #do=… (the page runs it once connected).
+fn shortcuts() -> serde_json::Value {
+    let icon = json!([{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }]);
+    let mut list = vec![
+        json!({ "name": "Unlock the Spark", "short_name": "Unlock", "url": "/#do=unlock", "icons": icon }),
+        json!({ "name": "Screenshot", "short_name": "Screenshot", "url": "/#do=screenshot", "icons": icon }),
+        json!({ "name": "Restart desktop", "short_name": "Restart desktop", "url": "/#do=restart-desktop", "icons": icon }),
+    ];
+    // "Monitor: PC" for each input you have named (Spark tab › Monitor).
+    for (code, label) in monitor::labels().into_iter().take(3) {
+        let label: String = label.chars().take(20).collect();
+        list.push(json!({ "name": format!("Show {label} on the monitor"), "short_name": format!("Monitor: {label}"), "url": format!("/#do=monitor:{code}"), "icons": icon }));
+    }
+    json!(list)
 }
 
 pub const ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#14171c"/><rect x="11" y="15" width="42" height="28" rx="4" fill="none" stroke="#76b900" stroke-width="4"/><path d="M24 51h16M32 43v8" stroke="#76b900" stroke-width="4" stroke-linecap="round"/><circle cx="32" cy="29" r="5" fill="#d6dae1"/></svg>"##;
@@ -417,6 +456,10 @@ mod tests {
         assert_eq!(safe_name("../../etc/passwd").as_deref(), Some("passwd"));
         assert_eq!(safe_name("C:\\x\\y.doc").as_deref(), Some("y.doc"));
         assert_eq!(safe_name(".."), None);
+        assert_eq!(web_link(" https://example.com/a?b=c "), Some("https://example.com/a?b=c"));
+        for bad in ["file:///etc/passwd", "javascript:alert(1)", "https://a b", "https://", "ftp://x.y", "http://x\ny"] {
+            assert_eq!(web_link(bad), None, "{bad}");
+        }
         assert_eq!(safe_name(""), None);
     }
 
@@ -579,6 +622,15 @@ pub async fn viewer_kick(State(app): State<Arc<App>>, headers: HeaderMap, Query(
 pub struct TicketReq {
     kind: String,
     name: Option<String>,
+    /// "pair": the address the phone should open (the page's own, or its Tailscale one).
+    base: Option<String>,
+}
+
+/// A QR code of `text` as SVG.
+fn qr_svg(text: &str) -> Option<String> {
+    use qrcode::render::svg;
+    let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M).ok()?;
+    Some(code.render::<svg::Color>().min_dimensions(240, 240).quiet_zone(true).dark_color(svg::Color("#000000")).light_color(svg::Color("#ffffff")).build())
 }
 
 /// A single-use ticket: "login" (30 s; Spark Deck's Desktop tab), "link" (10 min; the copied
@@ -591,13 +643,80 @@ pub async fn ticket(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q
         "login" => (Ticket::Login, 30),
         // "Copy link": pasted into another device, so a little longer.
         "link" => (Ticket::Login, 600),
+        // "Pair a phone": a QR code on this screen, scanned by the phone. Signs in once.
+        "pair" => (Ticket::Login, 300),
         "download" => match req.name.as_deref().and_then(safe_name) {
             Some(n) => (Ticket::Download(n), 60),
             None => return err(StatusCode::BAD_REQUEST, "bad file name"),
         },
         _ => return err(StatusCode::BAD_REQUEST, "unknown ticket kind"),
     };
-    Json(json!({ "ticket": app.auth.ticket(kind, std::time::Duration::from_secs(ttl)) })).into_response()
+    let ticket = app.auth.ticket(kind, std::time::Duration::from_secs(ttl));
+    if req.kind == "pair" {
+        let Some(base) = req.base.as_deref().and_then(web_link) else { return err(StatusCode::BAD_REQUEST, "bad address") };
+        let url = format!("{}/#ticket={ticket}", base.trim_end_matches('/'));
+        let Some(svg) = qr_svg(&url) else { return err(StatusCode::INTERNAL_SERVER_ERROR, "could not make the QR code") };
+        return Json(json!({ "ticket": ticket, "url": url, "svg": svg, "seconds": ttl })).into_response();
+    }
+    Json(json!({ "ticket": ticket })).into_response()
+}
+
+/// Follow a window: the one under a screen point, where one is now, or the active one.
+pub async fn window_at(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    let num = |k: &str| q.get(k).and_then(|v| v.parse::<f64>().ok()).map(|v| v.round() as i32);
+    let (Some(x), Some(y)) = (num("x"), num("y")) else { return err(StatusCode::BAD_REQUEST, "x and y needed") };
+    match tokio::task::spawn_blocking(move || windows::at(x, y)).await {
+        Ok(Ok(Some(w))) => Json(w).into_response(),
+        Ok(Ok(None)) => err(StatusCode::NOT_FOUND, "no window there"),
+        Ok(Err(e)) => err(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "failed"),
+    }
+}
+
+pub async fn window_get(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, UrlPath(id): UrlPath<String>) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    if id == "active" {
+        return match tokio::task::spawn_blocking(windows::active).await {
+            Ok(Ok((win, p))) => Json(json!({ "win": win, "pointer": p })).into_response(),
+            Ok(Err(e)) => err(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")),
+            Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "failed"),
+        };
+    }
+    let Ok(id) = id.parse::<u32>() else { return err(StatusCode::BAD_REQUEST, "bad window id") };
+    match tokio::task::spawn_blocking(move || windows::get(id)).await {
+        Ok(Ok(Some(w))) => Json(w).into_response(),
+        Ok(Ok(None)) => err(StatusCode::NOT_FOUND, "the window is gone"),
+        Ok(Err(e)) => err(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "failed"),
+    }
+}
+
+/// Rescue shell (shell.rs): a terminal over a WebSocket, `?cols=&rows=`.
+pub async fn shell_ws(
+    ws: axum::extract::WebSocketUpgrade,
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(q): Q,
+) -> Response {
+    let Some(who) = app.who(&headers, q.get("token").map(String::as_str)).await else {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    };
+    if app.child || !app.guard.settings().shell {
+        return err(StatusCode::FORBIDDEN, "the rescue shell is turned off (Spark tab)");
+    }
+    let name = match (app.peer(&headers).await, who) {
+        (Some(p), _) => p.name,
+        (None, Who::Device { name, .. }) => name,
+        (None, Who::Master) => "this computer or an SSH tunnel".into(),
+    };
+    let dim = |k: &str, d: u16| q.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (cols, rows) = (dim("cols", 80), dim("rows", 24));
+    ws.on_upgrade(move |sock| shell::session(sock, name, cols, rows))
 }
 
 /// A button on a phone alert. The ticket is the permission; the request must still come from
@@ -628,6 +747,13 @@ pub async fn act(State(app): State<Arc<App>>, headers: HeaderMap, UrlPath(t): Ur
                 Err(_) => "failed".into(),
             }
         }
+        (Some("doctor"), Some("restart"), None) => match app.restart_desktop("tapped in an alert") {
+            Ok(()) => "restarting the desktop".into(),
+            Err(e) => {
+                let _ = app.alerts.send("Desktop not restarted", &format!("{e:#}"), 3, &["information_source"], None).await;
+                format!("{e:#}")
+            }
+        },
         (Some("ping"), None, None) => {
             let _ = app.alerts.send("Buttons work", "The Spark got your tap.", 3, &["white_check_mark"], None).await;
             "pong".into()
@@ -663,6 +789,7 @@ pub async fn settings_get(State(app): State<Arc<App>>, headers: HeaderMap, Query
         "locked": locked,
         "guard": { "capBytes": cap, "usedBytes": used, "suggestedGb": guard::cap_gb(&guard::Settings { guard_gb: 0, ..s.clone() }) },
         "replay": { "frames": frames.len(), "from": frames.first(), "to": frames.last() },
+        "doctor": tokio::task::spawn_blocking(move || doctor::view(s.doctor)).await.unwrap_or_default(),
     }))
     .into_response()
 }
@@ -693,6 +820,123 @@ pub async fn settings_put(State(app): State<Arc<App>>, headers: HeaderMap, Query
 #[derive(serde::Deserialize)]
 pub struct LockReq {
     lock: bool,
+}
+
+#[derive(serde::Deserialize)]
+pub struct OpenReq {
+    url: String,
+}
+
+/// Only plain web links: no file:, javascript:, custom schemes, spaces or control characters.
+fn web_link(url: &str) -> Option<&str> {
+    let u = url.trim();
+    let ok = (u.starts_with("https://") || u.starts_with("http://"))
+        && u.len() > 8
+        && u.len() <= 8192
+        && !u.chars().any(|c| c.is_whitespace() || c.is_control());
+    ok.then_some(u)
+}
+
+/// "Send to Spark": open a link in the Spark's browser.
+pub async fn open_url(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, Json(r): Json<OpenReq>) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    let Some(url) = web_link(&r.url) else { return err(StatusCode::BAD_REQUEST, "only web links (http or https) can be opened") };
+    match std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            // Reap it in the background; xdg-open hands the link to the browser and exits.
+            std::thread::spawn(move || child.wait());
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot run xdg-open: {e}")),
+    }
+}
+
+/// Recent copies on either side, newest first (memory only).
+pub async fn clip_history(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    Json(json!({ "list": crate::clipboard::history() })).into_response()
+}
+
+pub async fn clip_history_clear(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    crate::clipboard::clear_history();
+    Json(json!({ "ok": true })).into_response()
+}
+
+/// A share that reached the server: the service worker was not running yet. Back to the page.
+pub async fn share_fallback() -> Response {
+    (StatusCode::SEE_OTHER, [(header::LOCATION, "/#share-lost")]).into_response()
+}
+
+/// The monitor and its inputs (DDC/CI). `?fresh=1` reads it again.
+pub async fn monitor_get(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    let fresh = q.get("fresh").is_some_and(|v| v == "1");
+    let a = app.clone();
+    match tokio::task::spawn_blocking(move || a.monitor.info(fresh)).await {
+        Ok(Ok(info)) => Json(info).into_response(),
+        Ok(Err(e)) => err(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct SwitchReq {
+    code: u8,
+}
+
+/// Show another input on the monitor.
+pub async fn monitor_switch(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, Json(r): Json<SwitchReq>) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    let a = app.clone();
+    match tokio::task::spawn_blocking(move || a.monitor.switch(r.code)).await {
+        Ok(Ok(info)) => Json(info).into_response(),
+        Ok(Err(e)) => err(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct LabelsReq {
+    labels: std::collections::BTreeMap<String, String>,
+}
+
+/// Name the monitor's inputs ("Spark", "PC", "Mac").
+pub async fn monitor_labels(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, Json(r): Json<LabelsReq>) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    match app.monitor.set_labels(r.labels) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
+/// Desktop Doctor's "Restart desktop" button.
+pub async fn doctor_restart(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    match app.restart_desktop("asked from the page") {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, format!("{e:#}")),
+    }
 }
 
 pub async fn lock_post(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, Json(r): Json<LockReq>) -> Response {

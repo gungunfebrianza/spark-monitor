@@ -8,7 +8,8 @@
 #   tests/e2e/run.sh            all of it (about 2 minutes)
 #   tests/e2e/run.sh api page   only some
 #
-# Needs: Xvfb, google-chrome (or chromium), node 22+, python3; openbox and dbus-daemon for "phone".
+# Needs: Xvfb, google-chrome (or chromium), node 22+, python3; openbox and dbus-daemon for "phone";
+# xmessage (x11-utils) for "more".
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
@@ -33,7 +34,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$E2E_DIR/home/.spark-deck"
+mkdir -p "$E2E_DIR/home/.spark-deck" "$E2E_DIR/doctor"
 echo "{\"ntfy\":{\"server\":\"http://127.0.0.1:$NTFY_PORT\",\"topic\":\"e2e\",\"gpuAlerts\":true}}" > "$E2E_DIR/home/.spark-deck/config.json"
 
 Xvfb :$DISP -screen 0 1920x1080x24 -nolisten tcp > "$E2E_DIR/xvfb.log" 2>&1 & PIDS+=($!)
@@ -45,15 +46,16 @@ DISPLAY=:$DISP "$CHROME" --user-data-dir="$E2E_DIR/chx" --no-first-run --no-defa
 "$CHROME" --headless=new --remote-debugging-port=$E2E_CDP --user-data-dir="$E2E_DIR/chc" --no-first-run about:blank \
   > "$E2E_DIR/client.log" 2>&1 & PIDS+=($!)
 
-env -u XAUTHORITY -u DBUS_SESSION_BUS_ADDRESS HOME="$E2E_DIR/home" PATH="$HERE/fakebin:$PATH" DISPLAY=:$DISP \
-  SPARK_MONITOR_URL="$E2E_URL" "$BIN" --listen 127.0.0.1:$E2E_PORT --token "$E2E_TOKEN" > "$E2E_DIR/server.log" 2>&1 &
+# SHELL: the rescue shell's login shell (a fresh HOME would start zsh's first-run questions).
+env -u XAUTHORITY -u DBUS_SESSION_BUS_ADDRESS HOME="$E2E_DIR/home" PATH="$HERE/fakebin:$PATH" DISPLAY=:$DISP SHELL=/bin/bash \
+  SPARK_MONITOR_URL="$E2E_URL" SPARK_MONITOR_TEST_DOCTOR="$E2E_DIR/doctor" "$BIN" --listen 127.0.0.1:$E2E_PORT --token "$E2E_TOKEN" > "$E2E_DIR/server.log" 2>&1 &
 SRV=$!
 for _ in $(seq 50); do curl -s -o /dev/null "$E2E_URL/" && break; sleep 0.1; done
 sleep 3   # the target window and the first replay picture
 
-export HOME_E2E="$E2E_DIR/home"
-SUITES=("${@:-api page phone}")
-[ $# -eq 0 ] && SUITES=(api page phone)
+export HOME_E2E="$E2E_DIR/home" E2E_DISPLAY=":$DISP"
+SUITES=("${@:-api page draw doctor extras more phone}")
+[ $# -eq 0 ] && SUITES=(api page draw doctor extras more phone)
 FAILED=0
 for s in "${SUITES[@]}"; do
   echo "== $s"

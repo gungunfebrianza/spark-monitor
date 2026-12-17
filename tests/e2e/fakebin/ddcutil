@@ -1,0 +1,11 @@
+#!/bin/bash
+# Test stand-in for ddcutil: one LG monitor on bus 3 with two HDMI inputs and a DisplayPort.
+echo "ddcutil $*" >> "$E2E_DIR/calls.log"
+state="$E2E_DIR/ddc-input"
+case "$*" in
+  detect*) printf 'Display 1\n   I2C bus:  /dev/i2c-3\n   Monitor:  GSM:LG FHD:\n' ;;
+  *capabilities*) printf 'Model: LG FHD\nVCP Features:\n   Feature: 60 (Input Source)\n      Values:\n         11: HDMI-1\n         12: HDMI-2\n         0f: DisplayPort-1\n' ;;
+  *getvcp*60*) echo "VCP 60 SNC x$(cat "$state" 2>/dev/null || echo 11)" ;;
+  *setvcp*60*) v=${*##* }; v=${v#0x}; echo "$v" > "$state" ;;
+  *) exit 1 ;;
+esac

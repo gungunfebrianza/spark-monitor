@@ -2,8 +2,20 @@ import fs from "fs";
 export const S = process.env.E2E_DIR;
 export const B = `http://127.0.0.1:${process.env.E2E_PORT}`;
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-export async function tab({ mobile = false, embed = false, w = 1600, h = 900 } = {}) {
-  const t = await (await fetch(`http://127.0.0.1:${process.env.E2E_CDP}/json/new?about:blank`, { method: "PUT" })).json();
+// A page in a new tab, or (window: true) in a window of its own: a background tab is hidden,
+// and the page pauses its picture when hidden.
+async function newTarget(window) {
+  const cdp = `http://127.0.0.1:${process.env.E2E_CDP}`;
+  if (!window) return (await fetch(`${cdp}/json/new?about:blank`, { method: "PUT" })).json();
+  const v = await (await fetch(`${cdp}/json/version`)).json();
+  const b = new WebSocket(v.webSocketDebuggerUrl); await new Promise((r) => (b.onopen = r));
+  const res = await new Promise((r) => { b.onmessage = (e) => { const m = JSON.parse(e.data); if (m.id === 1) r(m); };
+    b.send(JSON.stringify({ id: 1, method: "Target.createTarget", params: { url: "about:blank", newWindow: true } })); });
+  b.close();
+  return (await (await fetch(`${cdp}/json/list`)).json()).find((t) => t.id === res.result.targetId);
+}
+export async function tab({ mobile = false, embed = false, w = 1600, h = 900, window = false } = {}) {
+  const t = await newTarget(window);
   const ws = new WebSocket(t.webSocketDebuggerUrl); await new Promise((r) => (ws.onopen = r));
   let id = 0; const pend = new Map(), logs = [];
   ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.id && pend.has(m.id)) { pend.get(m.id)(m); pend.delete(m.id); }

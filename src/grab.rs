@@ -83,9 +83,7 @@ impl Rgb {
     }
 
     pub fn jpeg(&self, quality: u8) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        jpeg_encoder::Encoder::new(&mut out, quality).encode(&self.px, self.w as u16, self.h as u16, jpeg_encoder::ColorType::Rgb)?;
-        Ok(out)
+        crate::codec::jpeg(&self.px, self.w, self.h, self.w * 3, crate::codec::Layout::Rgb, quality, false)
     }
 
     pub fn png(&self) -> Result<Vec<u8>> {

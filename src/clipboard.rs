@@ -33,6 +33,42 @@ use crate::sys;
 
 /// Largest clipboard text synced in either direction.
 pub const MAX_CLIP: usize = 1 << 20;
+/// The history keeps this many recent copies, each up to HISTORY_TEXT bytes. Memory only:
+/// never written to disk, gone when spark-monitor stops.
+const HISTORY_LEN: usize = 12;
+const HISTORY_TEXT: usize = 64 * 1024;
+
+/// A recent copy, on either side.
+#[derive(Clone, serde::Serialize)]
+pub struct Copied {
+    pub text: String,
+    /// Unix ms.
+    pub at: u64,
+    /// "Spark", or the device that sent it.
+    pub from: String,
+}
+
+static HISTORY: std::sync::Mutex<std::collections::VecDeque<Copied>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Remember a copy; the same text again moves to the top.
+fn remember(text: &Arc<str>, from: &str) {
+    if text.trim().is_empty() || text.len() > HISTORY_TEXT {
+        return;
+    }
+    let mut h = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    h.retain(|c| *c.text != **text);
+    h.push_front(Copied { text: text.to_string(), at: crate::alerts::now_ms(), from: from.to_string() });
+    h.truncate(HISTORY_LEN);
+}
+
+/// Recent copies, newest first.
+pub fn history() -> Vec<Copied> {
+    HISTORY.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+}
+
+pub fn clear_history() {
+    HISTORY.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
 
 enum Req {
     Set(String, oneshot::Sender<()>),
@@ -79,7 +115,9 @@ impl Clipboard {
     }
 
     /// Put text on the remote clipboard; resolves once it is there (or after a timeout).
-    pub async fn set(&self, text: String) {
+    /// `from`: the device it came from, for the history.
+    pub async fn set(&self, text: String, from: &str) {
+        remember(&Arc::from(text.as_str()), from);
         let (done, wait) = oneshot::channel();
         if self.tx.send(Req::Set(text, done)).is_ok() {
             self.waker.wake();
@@ -244,6 +282,7 @@ fn deliver(data: Vec<u8>, last_sent: &mut Option<Vec<u8>>, updates: &broadcast::
         return;
     }
     let text: Arc<str> = String::from_utf8_lossy(&data).into();
+    remember(&text, "Spark");
     *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.clone());
     *last_sent = Some(data);
     let _ = updates.send(text);

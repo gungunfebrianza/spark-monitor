@@ -449,12 +449,7 @@ pub async fn notify_boot(port: u16, force: bool) -> Result<()> {
         eprintln!("the Spark has been up {:.0} minutes: not a boot, nothing sent (--force sends it anyway)", up / 60.0);
         return Ok(()); // a restart of the unit, not a boot
     }
-    let autologin = std::fs::read_to_string("/etc/gdm3/custom.conf").is_ok_and(|t| {
-        t.lines().any(|l| {
-            let l = l.trim().replace(' ', "").to_ascii_lowercase();
-            l == "automaticloginenable=true"
-        })
-    });
+    let autologin = crate::doctor::autologin();
     let msg = if autologin {
         "The desktop logs in by itself; spark-monitor is ready in a minute."
     } else {

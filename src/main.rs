@@ -10,17 +10,22 @@ mod audio;
 mod auth;
 mod capture;
 mod clipboard;
+mod codec;
 mod display;
+mod doctor;
 mod grab;
 mod guard;
 mod input;
+mod monitor;
 mod phone;
 mod stats;
 mod sys;
 mod tailnet;
 mod video;
 mod screenwatch;
+mod shell;
 mod web;
+mod windows;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -28,7 +33,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -71,6 +76,8 @@ OPTIONS:
                      with --force, even when the Spark has been up a while
   --rotate-token     Make a new access token: every browser and phone has to
                      sign in again with the new link
+  --doctor           Desktop Doctor's always-on helper: restart the login
+                     screen when automatic login got stuck (run as a service)
   -h, --help         Show this help
 ";
 
@@ -82,6 +89,7 @@ struct Args {
     notify_boot: bool,
     force: bool,
     rotate_token: bool,
+    doctor: bool,
     /// Serving the phone screen for the main server (see phone.rs).
     child: bool,
 }
@@ -95,6 +103,7 @@ fn parse_args() -> Result<Args> {
         notify_boot: false,
         force: false,
         rotate_token: false,
+        doctor: false,
         child: false,
     };
     let mut it = std::env::args().skip(1);
@@ -111,6 +120,7 @@ fn parse_args() -> Result<Args> {
             "--notify-boot" => args.notify_boot = true,
             "--force" => args.force = true,
             "--rotate-token" => args.rotate_token = true,
+            "--doctor" => args.doctor = true,
             "--child" => args.child = true,
             "-h" | "--help" => {
                 print!("{USAGE}");
@@ -214,6 +224,9 @@ struct Clients {
 
 /// Someone who used the mouse or keyboard this recently keeps control when another device joins.
 const BUSY_MS: u64 = 30_000;
+/// Control moving from a device used this recently is a handoff: the new one is told what you
+/// were working on (the active window), so a phone can open zoomed on it.
+const HANDOFF_MS: u64 = 10 * 60_000;
 /// No message (not even a WebSocket pong) for this long: the client is gone.
 const DEAD_AFTER: Duration = Duration::from_secs(30);
 
@@ -261,6 +274,11 @@ pub struct App {
     alerts: Arc<alerts::Alerts>,
     /// Who turned phone mode on, and a counter that cancels pending restores.
     phone: Mutex<(Option<u64>, u64)>,
+    /// Desktop Doctor: GNOME's crash screen is up; and a counter per crash, for the automatic fix.
+    crashed: AtomicBool,
+    crash_gen: AtomicU64,
+    /// The monitor's input, over DDC/CI.
+    monitor: monitor::Monitor,
 }
 
 impl App {
@@ -336,16 +354,13 @@ impl App {
 
     /// The newest client takes control (it is where the user just sat down), unless the device
     /// in control is being used right now: then the newcomer watches and can take over.
-    fn join(&self, id: u64, client: Client) {
+    /// Returns the device it took over from, if that one was in use a little while ago (a handoff).
+    fn join(&self, id: u64, client: Client) -> Option<String> {
         let mut c = self.clients();
-        let busy = c
-            .controller
-            .and_then(|i| c.map.get(&i))
-            .is_some_and(|cl| {
-                let last = cl.last_input.load(Ordering::Relaxed);
-                last > 0 && uptime_ms().saturating_sub(last) < BUSY_MS
-            });
+        let busy = Self::controller_busy(&c);
         let name = client.name.clone();
+        // The same device again (a reload) is not a handoff.
+        let from = if busy { None } else { Self::recent_controller(&c).filter(|f| *f != name) };
         c.map.insert(id, client);
         let moved = c.controller.is_some() && !busy;
         if !busy {
@@ -364,6 +379,38 @@ impl App {
         if !self.child {
             self.guard.viewing(true);
         }
+        from
+    }
+
+    /// Someone is using the device in control right now.
+    fn controller_busy(c: &Clients) -> bool {
+        c.controller.and_then(|i| c.map.get(&i)).is_some_and(|cl| {
+            let last = cl.last_input.load(Ordering::Relaxed);
+            last > 0 && uptime_ms().saturating_sub(last) < BUSY_MS
+        })
+    }
+
+    /// The device in control, if it was used within HANDOFF_MS.
+    fn recent_controller(c: &Clients) -> Option<String> {
+        let cl = c.controller.and_then(|i| c.map.get(&i))?;
+        let last = cl.last_input.load(Ordering::Relaxed);
+        (last > 0 && uptime_ms().saturating_sub(last) < HANDOFF_MS).then(|| cl.name.clone())
+    }
+
+    /// An app came back to the foreground: like joining, it takes control unless the device in
+    /// control is busy. Returns the device it took over from, for a handoff.
+    fn resume(&self, id: u64) -> Option<Option<String>> {
+        let mut c = self.clients();
+        if c.controller == Some(id) || !c.map.contains_key(&id) || Self::controller_busy(&c) {
+            return None;
+        }
+        let me = c.map.get(&id).map(|cl| cl.name.clone());
+        let from = Self::recent_controller(&c).filter(|f| Some(f) != me.as_ref());
+        c.controller = Some(id);
+        Self::notify_control(&c);
+        drop(c);
+        self.input.release_all();
+        Some(from)
     }
 
     /// Returns true if that was the last client.
@@ -384,6 +431,61 @@ impl App {
     }
 
     /// The last viewer left: lock the Spark after a few minutes if nobody comes back.
+    /// Desktop Doctor's fix: restart the login screen (and with it the desktop). It closes this
+    /// server too, so it answers first and restarts a moment later.
+    fn restart_desktop(self: &Arc<Self>, why: &str) -> Result<()> {
+        if !doctor::helper_installed() {
+            bail!("restarting the desktop needs a one-time setup: run ./doctor.sh on in the spark-monitor folder on the Spark");
+        }
+        eprintln!("desktop doctor: restarting the desktop ({why})");
+        self.broadcast(json!({ "t": "doctor", "restarting": true }));
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(doctor::restart_desktop).await {
+                eprintln!("desktop doctor: {e:#}");
+            }
+        });
+        Ok(())
+    }
+
+    /// Desktop Doctor: watch for GNOME's crash screen; tell the page and the phone, and fix it
+    /// by itself after a while unless that is turned off.
+    async fn watch_desktop(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let now = tokio::task::spawn_blocking(doctor::crashed).await.unwrap_or(false);
+            if now == self.crashed.swap(now, Ordering::Relaxed) {
+                continue;
+            }
+            self.broadcast(json!({ "t": "doctor", "crashed": now }));
+            if !now {
+                continue;
+            }
+            eprintln!("desktop doctor: GNOME's crash screen is up");
+            let auto = self.guard.settings().doctor && doctor::helper_installed();
+            let mins = doctor::AUTO_FIX_AFTER.as_secs() / 60;
+            let msg = if auto {
+                format!("GNOME crashed (\"Oh no! Something has gone wrong\"). It restarts by itself in {mins} minutes, or tap Restart desktop now.")
+            } else {
+                "GNOME crashed (\"Oh no! Something has gone wrong\"). Tap Restart desktop to bring it back.".to_string()
+            };
+            let buttons = vec![alerts::Button::Do("Restart desktop", "doctor:restart".into()), alerts::Button::Open];
+            if let Err(e) = self.alerts.send_with("The Spark's desktop crashed", &msg, 4, &["warning"], Some(self.port), buttons).await {
+                eprintln!("alert not sent: {e:#}");
+            }
+            if auto {
+                let generation = self.crash_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                let a = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(doctor::AUTO_FIX_AFTER).await;
+                    if a.crashed.load(Ordering::Relaxed) && a.crash_gen.load(Ordering::Relaxed) == generation && a.guard.settings().doctor {
+                        let _ = a.restart_desktop("nobody fixed the crash");
+                    }
+                });
+            }
+        }
+    }
+
     fn schedule_lock(self: &Arc<Self>) {
         let s = self.guard.settings();
         if self.child || !s.lock_on_leave {
@@ -494,6 +596,10 @@ fn main() -> Result<()> {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         return rt.block_on(alerts::notify_boot(args.listen.port(), args.force));
     }
+    if args.doctor {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        return rt.block_on(doctor::daemon());
+    }
     if args.rotate_token {
         let token = auth::rotate(&token_path()?)?;
         println!("New access token. Every browser and phone has to sign in again with:");
@@ -551,6 +657,9 @@ fn main() -> Result<()> {
             tailnet: tailnet::Tailnet::default(),
             alerts: Arc::new(alerts::Alerts::load()),
             phone: Mutex::new((None, 0)),
+            crashed: AtomicBool::new(false),
+            crash_gen: AtomicU64::new(0),
+            monitor: monitor::Monitor::default(),
         });
         // A crash or kill -9 may have left the screen rotated or scaled: put it back.
         if !args.child {
@@ -577,6 +686,7 @@ fn main() -> Result<()> {
                 }
             }));
             tokio::spawn(app.alerts.clone().run(args.listen.port()));
+            tokio::spawn(app.clone().watch_desktop());
             app.watcher.clone().start(app.alerts.clone(), guard.clone(), args.listen.port(), tokio::runtime::Handle::current());
             // Lock state for the page's Unlock button; the idle phone screen is stopped.
             let a = app.clone();
@@ -614,6 +724,13 @@ fn main() -> Result<()> {
                 get(|| async { ([(header::CONTENT_TYPE, "application/manifest+json")], web::manifest()) }),
             )
             .route("/ws", get(ws_handler))
+            .route("/api/shell", get(web::shell_ws))
+            .route("/api/windows/at", get(web::window_at))
+            .route("/api/windows/{id}", get(web::window_get))
+            // The rescue shell's terminal (xterm.js, MIT): loaded only when a shell is opened.
+            .route("/vendor/xterm.mjs", static_file("text/javascript", include_bytes!("../web/vendor/xterm.mjs")))
+            .route("/vendor/addon-fit.mjs", static_file("text/javascript", include_bytes!("../web/vendor/addon-fit.mjs")))
+            .route("/vendor/xterm.css", static_file("text/css", include_bytes!("../web/vendor/xterm.css")))
             .route("/api/files", get(web::list_files))
             .route("/api/files/download", get(web::download))
             .route("/api/files/upload", post(web::upload).layer(DefaultBodyLimit::disable()))
@@ -631,6 +748,12 @@ fn main() -> Result<()> {
             .route("/api/act/{ticket}", post(web::act))
             .route("/api/settings", get(web::settings_get).put(web::settings_put))
             .route("/api/lock", post(web::lock_post))
+            .route("/api/doctor/restart", post(web::doctor_restart))
+            .route("/api/monitor", get(web::monitor_get).post(web::monitor_switch))
+            .route("/api/open", post(web::open_url))
+            .route("/api/clipboard", get(web::clip_history).delete(web::clip_history_clear))
+            .route("/share", post(web::share_fallback))
+            .route("/api/monitor/labels", axum::routing::put(web::monitor_labels))
             .route("/api/watch", get(web::watch_list).post(web::watch_add))
             .route("/api/watch/{id}", axum::routing::delete(web::watch_remove))
             .route("/api/replay", get(web::replay_list).delete(web::replay_clear))
@@ -732,7 +855,8 @@ async fn ws_handler(
     }
     // Input events are tiny; the biggest message is a pasted clipboard.
     let max = clipboard::MAX_CLIP * 2;
-    let info = Info { name, key_id, ip, relay: peer.and_then(|p| p.relay) };
+    let cache = q.get("cache").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let info = Info { cache, name, key_id, ip, relay: peer.and_then(|p| p.relay) };
     ws.max_message_size(max).max_frame_size(max).on_upgrade(move |sock| session(sock, app, info))
 }
 
@@ -752,6 +876,8 @@ async fn phone_ws_handler(
 }
 
 struct Info {
+    /// Tile cache slots the page keeps (`?cache=`).
+    cache: usize,
     name: String,
     key_id: Option<String>,
     ip: Option<String>,
@@ -845,6 +971,17 @@ enum ClientMsg {
     Windows,
     #[serde(rename = "win")]
     Win { id: u32, a: String },
+    /// The part of the screen the page shows (zoomed in), or no fields for all of it.
+    #[serde(rename = "view")]
+    View { x: Option<usize>, y: Option<usize>, w: Option<usize>, h: Option<usize> },
+}
+
+/// Tell a device that just took over from `from` what was being worked on there.
+fn handoff(tx: mpsc::Sender<Message>, from: String) {
+    tokio::spawn(async move {
+        let (win, pointer) = tokio::task::spawn_blocking(windows::active).await.ok().and_then(Result::ok).unwrap_or((None, None));
+        let _ = tx.try_send(text(json!({ "t": "handoff", "from": from, "win": win, "pointer": pointer })));
+    });
 }
 
 async fn next_clip(rx: &mut Option<broadcast::Receiver<Arc<str>>>) -> Arc<str> {
@@ -876,6 +1013,9 @@ async fn session(sock: WebSocket, app: Arc<App>, info: Info) {
 
     let _ = misc_tx.try_send(text(json!({ "t": "hist", "list": app.history.snapshot(), "interval": stats::INTERVAL.as_millis() as u64 })));
     let _ = misc_tx.try_send(text(json!({ "t": "features", "clipboard": app.clipboard.is_some(), "phoneScreen": app.child, "build": build_id() })));
+    if !app.child && app.crashed.load(Ordering::Relaxed) {
+        let _ = misc_tx.try_send(text(json!({ "t": "doctor", "crashed": true })));
+    }
     let _ = misc_tx.try_send(text(json!({ "t": "net", "relay": info.relay })));
     let client = Client {
         tx: misc_tx.clone(),
@@ -885,7 +1025,7 @@ async fn session(sock: WebSocket, app: Arc<App>, info: Info) {
         kick: kick.clone(),
         key_id: info.key_id.clone(),
     };
-    app.join(id, client);
+    let handoff_from = app.join(id, client);
     if !app.child {
         let locked = tokio::task::spawn_blocking(guard::locked).await.unwrap_or(false);
         let _ = misc_tx.try_send(text(json!({ "t": "lock", "locked": locked })));
@@ -908,8 +1048,11 @@ async fn session(sock: WebSocket, app: Arc<App>, info: Info) {
         })
     });
     app.control_moved(id);
+    if let Some(from) = handoff_from {
+        handoff(misc_tx.clone(), from);
+    }
     let _ = misc_tx.try_send(text(json!({ "t": "phone", "p": app.display.phone() })));
-    app.capture.send(capture::Cmd::Join { id, out: frame_tx.clone() });
+    app.capture.send(capture::Cmd::Join { id, out: frame_tx.clone(), cache: info.cache });
     {
         let a = app.clone();
         let tx = misc_tx.clone();
@@ -1025,7 +1168,26 @@ async fn session(sock: WebSocket, app: Arc<App>, info: Info) {
                 let list = if app.child { tokio::task::spawn_blocking(phone::windows).await.ok().and_then(Result::ok).unwrap_or_default() } else { Vec::new() };
                 let _ = misc_tx.try_send(text(json!({ "t": "wins", "list": list })));
             }
-            ClientMsg::Pause { on } => cap(capture::Cmd::Pause(id, on)),
+            ClientMsg::Pause { on } => {
+                cap(capture::Cmd::Pause(id, on));
+                // Back from the background: pick up where the other device left off.
+                if !on
+                    && !app.child
+                    && let Some(from) = app.resume(id)
+                {
+                    app.control_moved(id);
+                    if let Some(from) = from {
+                        handoff(misc_tx.clone(), from);
+                    }
+                }
+            }
+            ClientMsg::View { x, y, w, h } => {
+                let v = match (x, y, w, h) {
+                    (Some(x), Some(y), Some(w), Some(h)) if w > 0 && h > 0 => Some((x, y, w, h)),
+                    _ => None,
+                };
+                cap(capture::Cmd::View(id, v));
+            }
             ClientMsg::Saver { on } => cap(capture::Cmd::Saver(id, on)),
             ClientMsg::ClipGet => {
                 let t = app.clipboard.as_ref().and_then(|c| c.current());
@@ -1068,7 +1230,12 @@ async fn session(sock: WebSocket, app: Arc<App>, info: Info) {
                     input.click(b);
                 }
             }
-            ClientMsg::Key { c, d } if c > 0 && c <= 247 => input.key((c + 8) as u8, d), // X keycode = evdev + 8
+            ClientMsg::Key { c, d } if c > 0 && c <= 247 => {
+                input.key((c + 8) as u8, d); // X keycode = evdev + 8
+                if d {
+                    cap(capture::Cmd::Typed(id));
+                }
+            }
             ClientMsg::ReleaseAll => input.release_all(),
             ClientMsg::Give { to } => {
                 app.take_control(to);
@@ -1105,6 +1272,7 @@ async fn session(sock: WebSocket, app: Arc<App>, info: Info) {
                 // waiting for it keeps the order with the keys that follow.
                 let a = app.clone();
                 let s: String = s.chars().take(10_000).collect();
+                cap(capture::Cmd::Typed(id));
                 if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a.input.type_text(&s)).await {
                     eprintln!("typing failed: {e:#}");
                 }
@@ -1114,7 +1282,8 @@ async fn session(sock: WebSocket, app: Arc<App>, info: Info) {
                 if let Some(cb) = &app.clipboard
                     && text.len() <= clipboard::MAX_CLIP
                 {
-                    cb.set(text).await;
+                    let from = app.clients().map.get(&id).map_or_else(|| "a browser".to_string(), |c| c.name.clone());
+                    cb.set(text, &from).await;
                 }
             }
             ClientMsg::Resolution { m, w, h } => {

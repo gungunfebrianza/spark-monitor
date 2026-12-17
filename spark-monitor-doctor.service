@@ -1,0 +1,11 @@
+[Unit]
+Description=Desktop Doctor: restart the login screen when automatic login got stuck (spark-monitor)
+# Runs all the time, also while no desktop is logged in (needs: loginctl enable-linger).
+
+[Service]
+ExecStart=%h/.local/bin/spark-monitor --doctor
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
