@@ -29,11 +29,13 @@ pub struct Settings {
     pub doctor: bool,
     /// Rescue shell: a terminal in the page (shell.rs).
     pub shell: bool,
+    /// Seedreel's engine port (seedreel.rs); 0 = `SEEDREEL_ENGINE_PORT`, else 7870.
+    pub seedreel_port: u16,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { lock_on_leave: true, lock_after_min: 3, memory_guard: true, guard_gb: 0, replay: true, replay_hours: 6, doctor: true, shell: true }
+        Self { lock_on_leave: true, lock_after_min: 3, memory_guard: true, guard_gb: 0, replay: true, replay_hours: 6, doctor: true, shell: true, seedreel_port: 0 }
     }
 }
 

@@ -20,6 +20,7 @@ in code, docs, tests or screenshots.
 - `src/alerts.rs`: phone alerts through Spark Deck's ntfy, with ticketed buttons.
 - `src/screenwatch.rs`: "Tell me when…" area watches and the replay recorder. `src/grab.rs`: one-off screen grabs.
 - `src/phone.rs`: the phone screen (Xvfb + dbus + openbox + a `--child` spark-monitor, relayed under `/phone/`).
+- `src/seedreel.rs`: Seedreel's engine on this machine: the `/seedreel/` proxy (and the tab's cookie), its jobs' processes labelled, named in alerts, 🔔 when it sends no notices itself.
 - `src/tailnet.rs`: owner-only check, device names and relay detection from `tailscale`.
 - `web/index.html`: the whole client. `__BUILD__` is replaced with a hash of the page, so open pages reload after an update.
   Drawing goes through `makePainter`, run in a Web Worker (OffscreenCanvas) when possible; `?draw=page` forces the page.

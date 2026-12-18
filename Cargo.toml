@@ -7,6 +7,9 @@ edition = "2024"
 anyhow = "1.0.105"
 axum = { version = "0.8.9", features = ["ws"] }
 futures-util = "0.3.34"
+# The Seedreel proxy (seedreel.rs): hyper's HTTP/1 client; both crates are already in the tree through axum.
+hyper = { version = "1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
 turbojpeg = { version = "1", features = ["cmake"] }
 libc = "0.2.191"
 png = "0.18.1"

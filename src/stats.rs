@@ -192,7 +192,7 @@ fn rate(prev: Option<(u64, u64)>, now: Option<(u64, u64)>, secs: f64) -> (Option
     }
 }
 
-pub async fn run(tx: watch::Sender<String>, history: History) {
+pub async fn run(tx: watch::Sender<String>, history: History, seedreel: Arc<crate::seedreel::Engine>) {
     let ncpu = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
     let mut prev_cpu = cpu_times();
     let mut prev_net = net_bytes();
@@ -228,7 +228,17 @@ pub async fn run(tx: watch::Sender<String>, history: History) {
         let mem = memory_kb();
         let fs = root_fs();
         let (load, uptime) = load_uptime();
-        let top = tokio::task::block_in_place(|| procs.top(total_delta, ncpu, 8));
+        // Seedreel's jobs (asked at most every 10 s), so its node, Chromium and ffmpeg say whose they are.
+        seedreel.refresh().await;
+        let top = tokio::task::block_in_place(|| {
+            let mut top = procs.top(total_delta, ncpu, 8);
+            for p in &mut top {
+                if let Some(label) = p["pid"].as_u64().and_then(|pid| seedreel.label(pid as u32)) {
+                    p["label"] = json!(label);
+                }
+            }
+            top
+        });
         let [gpu_util, gpu_temp, gpu_power, gpu_clock] = gpu().await.unwrap_or_default();
         let round = |v: Option<f64>| v.map(f64::round);
         let msg = json!({

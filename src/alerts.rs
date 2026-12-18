@@ -9,6 +9,10 @@
 //! - the Spark back online after a reboot (`spark-monitor --notify-boot`, from a boot-time unit),
 //! - a hot GPU, only when Spark Deck's own GPU alerts are off.
 //!
+//! A process that is part of a Seedreel job (seedreel.rs) is named with its job, e.g. "chrome in
+//! Seedreel render puddle-club, job e1abc", and the job itself is watched while Seedreel sends no
+//! notices of its own.
+//!
 //! Alerts carry buttons ("Stop it", "Open desktop", "Ignore 1 h"). Each button holds a
 //! single-use ticket (auth.rs), so the notification never contains the access token, and only
 //! the owner's tailnet devices can press them.
@@ -287,13 +291,23 @@ impl Alerts {
     }
 
     pub fn watch(&self, pid: u32) -> Result<Watch> {
-        let (name, start) = proc_info(pid).context("no such process")?;
+        let (name, _) = proc_info(pid).context("no such process")?;
+        self.watch_named(pid, name)
+    }
+
+    /// Watch a process under a name of our choosing (a Seedreel job's).
+    pub fn watch_named(&self, pid: u32, name: String) -> Result<Watch> {
+        let (_, start) = proc_info(pid).context("no such process")?;
         let w = Watch { pid, name, start, since: now_ms() };
         let mut cfg = self.lock();
         cfg.watch.retain(|x| x.pid != pid);
         cfg.watch.push(w.clone());
         Self::save(&cfg);
         Ok(w)
+    }
+
+    pub fn watching(&self, pid: u32) -> bool {
+        self.lock().watch.iter().any(|w| w.pid == pid)
     }
 
     pub fn unwatch(&self, pid: u32) {
@@ -340,7 +354,7 @@ impl Alerts {
     }
 
     /// Check memory, watched processes and (if needed) GPU temperature, forever.
-    pub async fn run(self: std::sync::Arc<Self>, port: u16) {
+    pub async fn run(self: std::sync::Arc<Self>, port: u16, seedreel: std::sync::Arc<crate::seedreel::Engine>) {
         let (mut mem_high, mut mem_alerted) = (0u32, false);
         let (mut gpu_high, mut gpu_alerted, mut gpu_check) = (0u32, false, 0u32);
         let mut oom_since = now_ms() / 1000;
@@ -354,6 +368,9 @@ impl Alerts {
                 continue;
             }
             let click = Some(port);
+            // Seedreel's jobs (asked at most every 10 s): names for what follows, and 🔔 on them.
+            seedreel.refresh().await;
+            seedreel.auto_watch(&self).await;
 
             if cfg.memory
                 && let Some((pct, used, total)) = mem_used_pct()
@@ -362,7 +379,9 @@ impl Alerts {
                 if mem_high >= 3 && !mem_alerted && !self.is_snoozed("memory") {
                     mem_alerted = true;
                     let top = biggest_process();
-                    let top_text = top.as_ref().map_or(String::new(), |(n, b, _)| format!(" Biggest: {n} ({}).", gb(*b)));
+                    let top_text = top.as_ref().map_or(String::new(), |(n, b, pid)| {
+                        format!(" Biggest: {} ({}).", crate::seedreel::in_job(n, seedreel.job_of(*pid).as_ref()), gb(*b))
+                    });
                     let msg = format!("{pct:.0}% used ({} of {}).{top_text} Programs may be killed soon.", gb(used), gb(total));
                     let mut buttons = Vec::new();
                     if let Some((name, _, pid)) = &top
@@ -389,10 +408,16 @@ impl Alerts {
                     told.pop_front();
                 }
                 let ran = duration(now_ms().saturating_sub(w.since));
+                let job = seedreel.job_of(w.pid);
+                let name = if w.name.starts_with("Seedreel ") { w.name.clone() } else { crate::seedreel::in_job(&w.name, job.as_ref()) };
+                let outcome = match &job {
+                    Some(j) => seedreel.outcome(&j.id).await.map(|s| format!(" The job {s}.")).unwrap_or_default(),
+                    None => String::new(),
+                };
                 let (title, msg, prio, tag) = if killed_for_memory(w.pid).await {
-                    (format!("{} was killed", w.name), format!("Out of memory (PID {}, watched for {ran}).", w.pid), 4, "skull")
+                    (format!("{name} was killed"), format!("Out of memory (PID {}, watched for {ran}).{outcome}", w.pid), 4, "skull")
                 } else {
-                    (format!("{} ended", w.name), format!("PID {} has exited (watched for {ran}).", w.pid), 3, "checkered_flag")
+                    (format!("{name} ended"), format!("PID {} has exited (watched for {ran}).{outcome}", w.pid), 3, "checkered_flag")
                 };
                 self.report(self.send(&title, &msg, prio, &[tag], click).await);
             }
@@ -405,8 +430,12 @@ impl Alerts {
                         if told.contains(&pid) || cfg.watch.iter().any(|w| w.pid == pid) {
                             continue;
                         }
-                        let msg = format!("The Spark ran out of memory and stopped {name} (PID {pid}, using {}).", gb(rss));
-                        self.report(self.send(&format!("{name} was killed: out of memory"), &msg, 4, &["skull"], click).await);
+                        // Seedreel's processes: "chrome in Seedreel render puddle-club, job e1abc", not only "chrome".
+                        let job = seedreel.job_of(pid);
+                        let who = job.as_ref().map_or(name.clone(), |j| j.alert_name());
+                        let what = crate::seedreel::in_job(&name, job.as_ref());
+                        let msg = format!("The Spark ran out of memory and stopped {what} (PID {pid}, using {}).", gb(rss));
+                        self.report(self.send(&format!("{who} was killed: out of memory"), &msg, 4, &["skull"], click).await);
                     }
                     oom_since = to;
                 }

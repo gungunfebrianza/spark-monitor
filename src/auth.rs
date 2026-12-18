@@ -193,6 +193,12 @@ impl Auth {
         gone
     }
 
+    /// A device key with this id is still good (not revoked, used in the last 30 days).
+    pub fn has_key(&self, id: &str) -> bool {
+        let cutoff = now_s().saturating_sub(KEY_UNUSED_DAYS * 86400);
+        self.store().keys.iter().any(|k| k.id == id && k.last_seen >= cutoff)
+    }
+
     /// Device keys without the secrets.
     pub fn keys(&self) -> Vec<DeviceKey> {
         self.store().keys.iter().map(|k| DeviceKey { key: String::new(), ..k.clone() }).collect()

@@ -117,6 +117,14 @@
   .info b { color: var(--text); font-weight: 500; }
   #tip { position: fixed; z-index: 40; pointer-events: none; background: #0f1216; border: 1px solid var(--line); border-radius: 5px;
     padding: 5px 7px; line-height: 1.5; white-space: nowrap; }
+  /* the Seedreel tab: the engine's own page, in a frame */
+  #panel #tab-seedreel { padding: 0; display: flex; flex-direction: column; overflow: hidden; }
+  #panel #tab-seedreel[hidden] { display: none; }
+  #sr-frame { flex: 1; width: 100%; border: 0; background: var(--bar); }
+  #sr-hint { padding: 14px; color: var(--dim); line-height: 1.5; }
+  #sr-hint b { color: var(--text); font-weight: 500; }
+  @media (min-width: 761px) { body.wide:not(.m) #panel { width: min(960px, 75vw); } }
+  td.name.sr { color: var(--accent); }
   .files a { color: var(--text); text-decoration: none; }
   .files a:hover { color: var(--accent); }
   .files td.n { color: var(--dim); }
@@ -405,6 +413,7 @@
     <button class="tab" data-tab="monitor">Monitor</button>
     <button class="tab" data-tab="files">Files</button>
     <button class="tab" data-tab="spark">Spark</button>
+    <button class="tab" data-tab="seedreel">Seedreel</button>
     <div class="spacer"></div>
     <button class="tb" id="panel-close" title="Close">✕</button>
   </header>
@@ -467,6 +476,10 @@
       <div class="sect"><span>Phone screen <span class="pill" id="sp-phonestate">…</span></span><button class="tb" id="sp-phoneopen">Open</button></div>
       <div class="note">A second, portrait desktop just for the phone: apps open full screen at twice the size, and the real monitor stays as it is. <a href="#" id="sp-phonestop">Stop it</a> to free its memory (it stops by itself after 2 idle hours).</div>
     </div>
+  </div>
+  <div class="body" id="tab-seedreel" hidden>
+    <div id="sr-hint" hidden></div>
+    <iframe id="sr-frame" title="Seedreel" hidden></iframe>
   </div>
   <div class="body files" id="tab-files" hidden>
     <div class="btnrow"><button class="tb" id="f-up">Upload files…</button><button class="tb" id="f-reload">Refresh</button></div>
@@ -1156,12 +1169,15 @@ function showTab() {
   $("tab-monitor").hidden = settings.tab !== "monitor";
   $("tab-files").hidden = settings.tab !== "files";
   $("tab-spark").hidden = settings.tab !== "spark";
+  $("tab-seedreel").hidden = settings.tab !== "seedreel";
+  document.body.classList.toggle("wide", !$("panel").hidden && settings.tab === "seedreel");
   $("b-monitor").classList.toggle("on", !$("panel").hidden && (settings.tab === "monitor" || settings.tab === "spark"));
   $("b-files").classList.toggle("on", !$("panel").hidden && settings.tab === "files");
   $("b-desk").classList.toggle("on", $("panel").hidden);
   document.body.classList.toggle("panel-open", !$("panel").hidden);
   if (!mobileReady) return;   // the parts below are set up further down
   if (!$("panel").hidden && settings.tab === "files") files.load();
+  if (!$("panel").hidden && settings.tab === "seedreel") seedreel.load(); else seedreel.unload();
   if (!$("panel").hidden && settings.tab === "monitor") { drawCharts(); alerts.load(); }
   if (!$("panel").hidden && settings.tab === "spark") { spark.load(); if (!monitorIn.info) monitorIn.load(); }
   view_.update();
@@ -1346,19 +1362,49 @@ function onStats(m) {
   const tb = $("procs"); tb.innerHTML = "";
   for (const p of m.procs || []) {
     const tr = document.createElement("tr");
-    for (const [v, cls] of [[p.name, "name"], [p.pid, "n"], [`${p.cpu.toFixed(1)}%`, "n"], [fmtBytes(p.rss), "n"]]) {
+    // A Seedreel job's node, Chromium or ffmpeg: "🎬 Seedreel: render <target>" (the server says whose it is).
+    for (const [v, cls] of [[p.label || p.name, p.label ? "name sr" : "name"], [p.pid, "n"], [`${p.cpu.toFixed(1)}%`, "n"], [fmtBytes(p.rss), "n"]]) {
       const td = document.createElement("td"); td.className = cls; td.textContent = v; tr.append(td);
+      if (p.label && cls !== "n") td.title = `${p.name}, part of a Seedreel job`;
     }
     const td = document.createElement("td"), bell = document.createElement("button");
     const on = alerts.watching(p.pid);
     bell.className = "bell" + (on ? " on" : ""); bell.textContent = "🔔";
     bell.title = on ? "Watching: tap to stop" : "Tell my phone when this process ends";
-    bell.onclick = () => alerts.toggleWatch(p.pid, p.name);
+    bell.onclick = () => alerts.toggleWatch(p.pid, p.label ? `${p.name} (${p.label})` : p.name);
     td.append(bell); tr.append(td);
     tb.append(tr);
   }
   drawCharts();
 }
+
+// ---------- Seedreel: the engine's own page (npx seedreel serve), through /seedreel/ ----------
+const seedreel = {
+  shown: false,
+  async load() {
+    if (seedreel.shown) return;
+    const hint = $("sr-hint"), frame = $("sr-frame");
+    // Gives this browser the frame's cookie (the frame's own requests carry no token), and says whether the engine runs.
+    const r = await api("/api/seedreel").catch(() => null);
+    const j = r?.ok ? await r.json().catch(() => null) : null;
+    if (settings.tab !== "seedreel" || $("panel").hidden) return;
+    if (!j || !j.running) {
+      hint.hidden = false; frame.hidden = true;
+      hint.innerHTML = !r ? "The Spark can't be reached." : !r.ok ? "Signed out: connect again." :
+        `Seedreel's engine isn't running. Start it on the Spark, in the Seedreel checkout: <b>npx seedreel serve</b>` +
+        `<div style="margin-top:10px"><button class="tb" id="sr-retry">Try again</button></div>`;
+      const b = $("sr-retry"); if (b) b.onclick = () => seedreel.load();
+      return;
+    }
+    hint.hidden = true; frame.hidden = false; seedreel.shown = true;
+    frame.src = "/seedreel/";
+  },
+  // Leaving the tab closes the page, and with it its event stream.
+  unload() {
+    if (!seedreel.shown) return;
+    seedreel.shown = false; $("sr-frame").src = "about:blank";
+  },
+};
 
 // ---------- files ----------
 const files = {
@@ -2376,6 +2422,7 @@ const cmdk = {
       ["System monitor", "graphs, processes", () => openPanel("monitor")],
       ["Files", "upload, download ~/Downloads", () => openPanel("files")],
       ["Spark tab", "lock, devices, watches, doctor", () => openPanel("spark")],
+      ["Seedreel", "renders and jobs on the Spark", () => openPanel("seedreel")],
       [audio.on ? "Sound off" : "Sound on", "desktop audio", () => audio.toggle()],
       ["Fullscreen", "", click("b-full")],
       ["Lock the Spark", "", () => send({ t: "lock" }), lockState.locked],

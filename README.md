@@ -404,6 +404,27 @@ is frozen. At the login screen (no desktop session) spark-monitor itself isn't
 running; Desktop Doctor handles that case. Closing the terminal hangs it up.
 Turn it off in the Spark tab.
 
+### Seedreel
+
+Seedreel is a video renderer; `npx seedreel serve` runs its engine on
+`127.0.0.1:7870`, on the Spark itself. The panel's **Seedreel** tab shows the
+engine's own page (its jobs, approvals and recent frames), through
+spark-monitor at `/seedreel/`, behind the same sign-in. When the engine isn't
+running, the tab says how to start it.
+
+- **Process list:** a running job's processes (node, Chromium, ffmpeg) read
+  *🎬 Seedreel: render &lt;film&gt;* instead of only their names.
+- **Alerts:** *Killed: out of memory*, *Memory almost full*, *Stopped* and
+  *Process ended* name the job, e.g. *chrome in Seedreel render &lt;film&gt;, job
+  e1abc*.
+- **🔔 by itself:** while Seedreel sends no phone notices of its own, its
+  running jobs are watched, so *Process ended* tells you when one is done (and
+  how it ended). When it does send them (the same topic), spark-monitor stays
+  quiet. Take a job's 🔔 off and it stays off.
+- **Port:** `seedreelPort` in `~/.config/spark-monitor/settings.json`, else
+  `SEEDREEL_ENGINE_PORT`, else 7870. Jobs are asked for at most every 10 s,
+  only while a page is open or alerts are on.
+
 ## Using it
 
 | Control | What it does |
@@ -476,6 +497,12 @@ encode-time counters. Logs: `journalctl --user -u spark-monitor -f`.
   page hangs it up (whatever ignores that is ended 3 s later). At most 4 at once.
 - **Files:** uploads appear only once complete and never overwrite an existing
   file. Downloads are limited to the Downloads folder.
+- **Seedreel:** `/seedreel/` needs the token or a device key like everything
+  else; the tab's frame gets a cookie instead (HttpOnly, SameSite=Strict, only
+  for `/seedreel/`, 12 hours, ends with the device key). The engine gets a
+  short list of headers (never the token, cookies or Tailscale's identity),
+  `Host: 127.0.0.1`, and `X-Forwarded-By: spark-monitor`; uploads up to 64 MB.
+  Its page shares this page's origin, so it is trusted like this page.
 - **Screen settings:** resolution and phone mode keep the originals in
   `~/.config/spark-monitor/restore.json` until they're put back, so even a
   crash or `kill -9` can't leave the desktop rotated or enlarged. Only the

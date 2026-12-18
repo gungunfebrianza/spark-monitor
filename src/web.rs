@@ -39,7 +39,7 @@ fn err(code: StatusCode, msg: impl std::fmt::Display) -> Response {
 }
 
 /// Token from the X-Token header (fetch) or ?token= (plain links); see `App::check_access`.
-async fn authorized(app: &App, headers: &HeaderMap, q: &HashMap<String, String>) -> bool {
+pub(crate) async fn authorized(app: &App, headers: &HeaderMap, q: &HashMap<String, String>) -> bool {
     let given = headers.get("x-token").and_then(|v| v.to_str().ok()).or(q.get("token").map(String::as_str));
     app.check_access(headers, given).await
 }
@@ -734,8 +734,11 @@ pub async fn act(State(app): State<Arc<App>>, headers: HeaderMap, UrlPath(t): Ur
     let msg = match (parts.next(), parts.next(), parts.next()) {
         (Some("stop"), Some(pid), Some(start)) => {
             let (Ok(pid), Ok(start)) = (pid.parse(), start.parse()) else { return err(StatusCode::BAD_REQUEST, "bad action") };
+            // Part of a Seedreel job: say which ("chrome in Seedreel render …, job …").
+            let job = app.seedreel.job_of(pid);
             match tokio::task::spawn_blocking(move || guard::stop_process(pid, start)).await {
                 Ok(Ok(name)) => {
+                    let name = crate::seedreel::in_job(&name, job.as_ref());
                     let a = app.alerts.clone();
                     let _ = a.send(&format!("Stopped {name}"), "It was asked to quit; it is ended for good in 8 seconds if it doesn't.", 3, &["white_check_mark"], None).await;
                     format!("stopped {name}")

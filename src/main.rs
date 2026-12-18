@@ -23,6 +23,7 @@ mod sys;
 mod tailnet;
 mod video;
 mod screenwatch;
+mod seedreel;
 mod shell;
 mod web;
 mod windows;
@@ -279,6 +280,8 @@ pub struct App {
     crash_gen: AtomicU64,
     /// The monitor's input, over DDC/CI.
     monitor: monitor::Monitor,
+    /// Seedreel's engine on this machine: its tab, its jobs' names.
+    seedreel: Arc<seedreel::Engine>,
 }
 
 impl App {
@@ -633,9 +636,10 @@ fn main() -> Result<()> {
     rt.block_on(async move {
         let (stats_tx, _) = watch::channel(String::new());
         let history = stats::History::default();
-        tokio::spawn(stats::run(stats_tx.clone(), history.clone()));
-        let (shutdown, _) = watch::channel(false);
         let guard = Arc::new(guard::Guard::load());
+        let engine = Arc::new(seedreel::Engine::new(guard.clone()));
+        tokio::spawn(stats::run(stats_tx.clone(), history.clone(), engine.clone()));
+        let (shutdown, _) = watch::channel(false);
         let app = Arc::new(App {
             auth: auth::Auth::new(token_path()?, token.clone(), fixed_token),
             port: args.listen.port(),
@@ -660,6 +664,7 @@ fn main() -> Result<()> {
             crashed: AtomicBool::new(false),
             crash_gen: AtomicU64::new(0),
             monitor: monitor::Monitor::default(),
+            seedreel: engine.clone(),
         });
         // A crash or kill -9 may have left the screen rotated or scaled: put it back.
         if !args.child {
@@ -685,7 +690,7 @@ fn main() -> Result<()> {
                     _ => a.auth.ticket(auth::Ticket::Action(what.to_string()), hours(12)),
                 }
             }));
-            tokio::spawn(app.alerts.clone().run(args.listen.port()));
+            tokio::spawn(app.alerts.clone().run(args.listen.port(), engine.clone()));
             tokio::spawn(app.clone().watch_desktop());
             app.watcher.clone().start(app.alerts.clone(), guard.clone(), args.listen.port(), tokio::runtime::Handle::current());
             // Lock state for the page's Unlock button; the idle phone screen is stopped.
@@ -761,6 +766,11 @@ fn main() -> Result<()> {
             .route("/api/snap", post(web::snap))
             .route("/api/thumb", get(web::thumb))
             .route("/api/phone-screen", get(web::phone_screen_get).delete(web::phone_screen_stop))
+            // Seedreel's engine (seedreel.rs): its page and API, streamed; uploads up to 64 MB.
+            .route("/api/seedreel", get(seedreel::tab))
+            .route("/seedreel", get(seedreel::bare))
+            .route("/seedreel/", axum::routing::any(seedreel::proxy).layer(DefaultBodyLimit::disable()))
+            .route("/seedreel/{*rest}", axum::routing::any(seedreel::proxy).layer(DefaultBodyLimit::disable()))
             .with_state(app.clone());
 
         let listener = tokio::net::TcpListener::bind(args.listen)
