@@ -9,7 +9,7 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant, SystemTime},
 };
@@ -18,6 +18,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 const KEY_UNUSED_DAYS: u64 = 30;
+/// Cap live tickets so alert/QR storms cannot grow memory unboundedly over long TTLs.
+const MAX_TICKETS: usize = 512;
 
 fn now_s() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -64,6 +66,8 @@ pub enum Ticket {
     Download(String),
     /// A button in a phone alert.
     Action(String),
+    /// A single-use link to a cropped area-watch snapshot JPEG.
+    WatchSnap(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,38 +79,26 @@ pub enum Who {
 pub struct Auth {
     token_path: PathBuf,
     store_path: PathBuf,
-    token: Mutex<(String, Option<SystemTime>)>,
+    token: Mutex<(String, Option<crate::persist::FileId>)>,
     store: Mutex<Store>,
     tickets: Mutex<HashMap<String, (Instant, Ticket)>>,
     /// Fixed token from --token: never reloaded or rotated.
     fixed: bool,
 }
 
-fn mtime(p: &PathBuf) -> Option<SystemTime> {
-    std::fs::metadata(p).and_then(|m| m.modified()).ok()
-}
-
-fn write_private(path: &PathBuf, data: &[u8]) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    if let Some(dir) = path.parent() {
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?.write_all(data)?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
+fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    crate::persist::atomic_write(path, data, 0o600)
 }
 
 impl Auth {
     pub fn new(token_path: PathBuf, token: String, fixed: bool) -> Self {
         let store_path = token_path.with_file_name("devices.json");
-        let store = std::fs::read(&store_path).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default();
-        let m = if fixed { None } else { mtime(&token_path) };
+        let store = crate::persist::load_json_or_default(&store_path);
+        let id = if fixed { None } else { crate::persist::file_id(&token_path) };
         Self {
             token_path,
             store_path,
-            token: Mutex::new((token, m)),
+            token: Mutex::new((token, id)),
             store: Mutex::new(store),
             tickets: Mutex::new(HashMap::new()),
             fixed,
@@ -118,6 +110,7 @@ impl Auth {
     }
 
     fn save(&self, s: &Store) {
+        let _lock = crate::persist::FileLock::acquire(&self.store_path).ok();
         if let Ok(t) = serde_json::to_vec_pretty(s) {
             let _ = write_private(&self.store_path, &t);
         }
@@ -128,8 +121,8 @@ impl Auth {
     pub fn master(&self) -> String {
         let mut t = self.token.lock().unwrap_or_else(|e| e.into_inner());
         if !self.fixed {
-            let m = mtime(&self.token_path);
-            if m != t.1
+            let id = crate::persist::file_id(&self.token_path);
+            if id != t.1
                 && let Ok(new) = std::fs::read_to_string(&self.token_path)
             {
                 let new = new.trim().to_string();
@@ -140,7 +133,7 @@ impl Auth {
                     self.save(&s);
                     eprintln!("access token changed: every device has to sign in again");
                 }
-                t.1 = m;
+                t.1 = id;
             }
         }
         t.0.clone()
@@ -224,6 +217,11 @@ impl Auth {
         let mut m = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         m.retain(|_, (exp, _)| *exp > now);
+        if m.len() >= MAX_TICKETS
+            && let Some(oldest) = m.iter().min_by_key(|(_, (exp, _))| *exp).map(|(k, _)| k.clone())
+        {
+            m.remove(&oldest);
+        }
         m.insert(t.clone(), (now + ttl, kind));
         t
     }
@@ -234,13 +232,26 @@ impl Auth {
         let (exp, kind) = m.remove(t)?;
         (exp > Instant::now()).then_some(kind)
     }
+
+    /// Read a non-expired ticket without consuming it (for read-only `WatchSnap` notification
+    /// previews that mobile ntfy clients fetch multiple times: HEAD + preview + full view).
+    pub fn peek_watch_snap(&self, t: &str) -> Option<String> {
+        let mut m = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        m.retain(|_, (exp, _)| *exp > now);
+        match m.get(t) {
+            Some((_, Ticket::WatchSnap(name))) => Some(name.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// `spark-monitor --rotate-token`: a new master token; every device key ends with it.
-pub fn rotate(path: &PathBuf) -> Result<String> {
+pub fn rotate(path: &Path) -> Result<String> {
+    let store = path.with_file_name("devices.json");
+    let _lock = crate::persist::FileLock::acquire(&store)?;
     let token = random_hex(16);
     write_private(path, token.as_bytes()).context("cannot write the token file")?;
-    let store = path.with_file_name("devices.json");
     if let Ok(t) = std::fs::read(&store)
         && let Ok(mut s) = serde_json::from_slice::<Store>(&t)
     {
@@ -278,6 +289,15 @@ mod tests {
         let new = rotate(&tp).unwrap();
         assert_eq!(a.check(&new), Some(Who::Master));
         assert!(a.check("master1").is_none() && a.check(&key2).is_none(), "rotation ends old token and keys");
+        // WatchSnap tickets are read-only and reusable across preview + tap until TTL.
+        let snap_t = a.ticket(Ticket::WatchSnap("watch-1.jpg".into()), Duration::from_secs(60));
+        assert_eq!(a.peek_watch_snap(&snap_t).as_deref(), Some("watch-1.jpg"));
+        assert_eq!(a.peek_watch_snap(&snap_t).as_deref(), Some("watch-1.jpg"));
+        // Ticket cap keeps memory bounded even under bursts.
+        for _ in 0..MAX_TICKETS + 20 {
+            a.ticket(Ticket::Login, Duration::from_secs(60));
+        }
+        assert!(a.tickets.lock().unwrap().len() <= MAX_TICKETS);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

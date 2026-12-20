@@ -9,7 +9,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use tokio::{process::Command, sync::watch, time};
+use tokio::{sync::watch, time};
 
 pub const INTERVAL: Duration = Duration::from_secs(2);
 /// 5 minutes of samples.
@@ -125,11 +125,12 @@ struct Procs {
 }
 
 impl Procs {
-    /// Top processes by CPU since the last call: (pid, name, cpu %, rss bytes).
-    fn top(&mut self, total_delta: u64, ncpu: f64, n: usize) -> Vec<Value> {
+    /// Top processes by CPU merged with top processes by RAM and active GPU compute apps:
+    /// (pid, name, cpu %, rss bytes, gpu_mem bytes, start ticks, protected).
+    fn top(&mut self, total_delta: u64, ncpu: f64, gpu_procs: &HashMap<u32, u64>, n_cpu: usize, n_mem: usize) -> Vec<Value> {
         let page = 4096u64.max(unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64);
         let mut now = HashMap::new();
-        let mut rows: Vec<(f64, u32, String, u64)> = Vec::new();
+        let mut rows: Vec<(f64, u32, String, u64, u64, u64)> = Vec::new();
         let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
         for e in dir.flatten() {
             let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
@@ -142,45 +143,65 @@ impl Procs {
                 continue;
             }
             let ticks = f[11].parse::<u64>().unwrap_or(0) + f[12].parse::<u64>().unwrap_or(0);
+            let start = f[19].parse::<u64>().unwrap_or(0);
             let rss = f[21].parse::<u64>().unwrap_or(0) * page;
             now.insert(pid, ticks);
-            if let Some(&p) = self.prev.get(&pid)
-                && total_delta > 0
-            {
-                let cpu = (ticks.saturating_sub(p)) as f64 / total_delta as f64 * ncpu * 100.0;
-                rows.push((cpu, pid, name, rss));
-            }
+            let cpu = match self.prev.get(&pid) {
+                Some(&p) if total_delta > 0 => (ticks.saturating_sub(p)) as f64 / total_delta as f64 * ncpu * 100.0,
+                _ => 0.0,
+            };
+            let gmem = gpu_procs.get(&pid).copied().unwrap_or(0);
+            rows.push((cpu, pid, name, rss, gmem, start));
         }
         self.prev = now;
+
+        // Collect union of top CPU, top RAM, and GPU compute processes so an idle memory leak is never hidden.
+        let mut picked: HashMap<u32, (f64, u32, String, u64, u64, u64)> = HashMap::new();
         rows.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.3.cmp(&a.3)));
-        rows.into_iter()
-            .take(n)
-            .map(|(cpu, pid, name, rss)| json!({ "pid": pid, "name": name, "cpu": (cpu * 10.0).round() / 10.0, "rss": rss }))
+        for r in rows.iter().take(n_cpu) {
+            picked.insert(r.1, r.clone());
+        }
+        rows.sort_by(|a, b| b.3.cmp(&a.3).then(b.0.total_cmp(&a.0)));
+        for r in rows.iter().take(n_mem) {
+            picked.entry(r.1).or_insert_with(|| r.clone());
+        }
+        for r in &rows {
+            if r.4 > 0 {
+                picked.entry(r.1).or_insert_with(|| r.clone());
+            }
+        }
+        let mut out: Vec<_> = picked.into_values().collect();
+        out.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.3.cmp(&a.3)));
+        out.truncate(14);
+        out.into_iter()
+            .map(|(cpu, pid, name, rss, gmem, start)| {
+                let prot = crate::guard::protected(&name) || pid == std::process::id();
+                json!({
+                    "pid": pid,
+                    "name": name,
+                    "cpu": (cpu * 10.0).round() / 10.0,
+                    "rss": rss,
+                    "gpuMem": (gmem > 0).then_some(gmem),
+                    "start": start,
+                    "protected": prot,
+                })
+            })
             .collect()
     }
 }
 
-fn num(v: Option<&str>) -> Option<f64> {
-    v?.trim().parse().ok() // "[N/A]" and friends become None
-}
-
-async fn gpu() -> Option<[Option<f64>; 4]> {
-    let out = time::timeout(
-        Duration::from_secs(3),
-        Command::new("nvidia-smi")
-            .args([
-                "--query-gpu=utilization.gpu,temperature.gpu,power.draw,clocks.gr",
-                "--format=csv,noheader,nounits",
-            ])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut f = text.lines().next()?.split(',');
-    Some([num(f.next()), num(f.next()), num(f.next()), num(f.next())])
+/// Lightweight /proc-only coarse sample (0 forks), used by Replay while no viewers are connected.
+pub fn quick_coarse_sample() -> crate::bus::CoarseSample {
+    let mem_pct = memory_kb().and_then(|(u, t)| (t > 0).then_some((100.0 * u as f64 / t as f64) as f32));
+    crate::bus::CoarseSample {
+        at: crate::alerts::now_ms(),
+        cpu: None,
+        mem_pct,
+        gpu: None,
+        gpu_temp: None,
+        gpu_power: None,
+        cpu_temp: cpu_temp().map(|t| t as f32),
+    }
 }
 
 fn rate(prev: Option<(u64, u64)>, now: Option<(u64, u64)>, secs: f64) -> (Option<f64>, Option<f64>) {
@@ -192,7 +213,7 @@ fn rate(prev: Option<(u64, u64)>, now: Option<(u64, u64)>, secs: f64) -> (Option
     }
 }
 
-pub async fn run(tx: watch::Sender<String>, history: History, seedreel: Arc<crate::seedreel::Engine>) {
+pub async fn run(tx: watch::Sender<String>, history: History, seedreel: Arc<crate::seedreel::Engine>, hub: Arc<crate::bus::Hub>) {
     let ncpu = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
     let mut prev_cpu = cpu_times();
     let mut prev_net = net_bytes();
@@ -228,10 +249,13 @@ pub async fn run(tx: watch::Sender<String>, history: History, seedreel: Arc<crat
         let mem = memory_kb();
         let fs = root_fs();
         let (load, uptime) = load_uptime();
+        let ctemp = cpu_temp();
         // Seedreel's jobs (asked at most every 10 s), so its node, Chromium and ffmpeg say whose they are.
         seedreel.refresh().await;
+        let gpu_sample = hub.gpu().await.unwrap_or_default();
+        let gpu_procs = gpu_sample.procs.clone();
         let top = tokio::task::block_in_place(|| {
-            let mut top = procs.top(total_delta, ncpu, 8);
+            let mut top = procs.top(total_delta, ncpu, &gpu_procs, 8, 6);
             for p in &mut top {
                 if let Some(label) = p["pid"].as_u64().and_then(|pid| seedreel.label(pid as u32)) {
                     p["label"] = json!(label);
@@ -239,22 +263,32 @@ pub async fn run(tx: watch::Sender<String>, history: History, seedreel: Arc<crat
             }
             top
         });
-        let [gpu_util, gpu_temp, gpu_power, gpu_clock] = gpu().await.unwrap_or_default();
+        let now_ms = crate::alerts::now_ms();
+        let mem_pct = mem.and_then(|(u, t)| (t > 0).then_some((100.0 * u as f64 / t as f64) as f32));
+        hub.record_coarse(crate::bus::CoarseSample {
+            at: now_ms,
+            cpu: cpu.map(|v| v as f32),
+            mem_pct,
+            gpu: gpu_sample.util.map(|v| v as f32),
+            gpu_temp: gpu_sample.temp.map(|v| v as f32),
+            gpu_power: gpu_sample.power.map(|v| v as f32),
+            cpu_temp: ctemp.map(|v| v as f32),
+        });
         let round = |v: Option<f64>| v.map(f64::round);
         let msg = json!({
             "t": "stats",
-            "time": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
+            "time": now_ms,
             "cpu": round(cpu),
-            "cpuTemp": round(cpu_temp()),
+            "cpuTemp": round(ctemp),
             "load": load,
             "ncpu": ncpu,
             "uptime": uptime,
             "memUsed": mem.map(|m| m.0 * 1024),
             "memTotal": mem.map(|m| m.1 * 1024),
-            "gpu": gpu_util,
-            "gpuTemp": gpu_temp,
-            "gpuPower": gpu_power,
-            "gpuClock": gpu_clock,
+            "gpu": gpu_sample.util,
+            "gpuTemp": gpu_sample.temp,
+            "gpuPower": gpu_sample.power,
+            "gpuClock": gpu_sample.clock,
             "netRx": round(rx),
             "netTx": round(txb),
             "diskRead": round(rd),

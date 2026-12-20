@@ -1,14 +1,16 @@
-//! Two-way clipboard sync with the X CLIPBOARD selection.
+//! Two-way clipboard sync with the X CLIPBOARD selection (text + PNG images).
 //!
 //! * Remote -> browser: XFixes says when another app takes the clipboard; we
 //!   ask for its text (handling INCR for large copies) and broadcast it.
-//! * Browser -> remote: we become the clipboard owner and serve the text to
-//!   any app that pastes.
+//! * Browser -> remote: we become the clipboard owner and serve text or PNG images
+//!   to any app that pastes.
+//! * History (in-memory only): recent copies, pinnable, with an optional temporary
+//!   pause window for sensitive copies.
 
 use std::{
     os::fd::AsRawFd,
     sync::{
-        Arc,
+        Arc, Mutex,
         mpsc::{self, Receiver, TryRecvError},
     },
     time::{Duration, Instant},
@@ -33,9 +35,11 @@ use crate::sys;
 
 /// Largest clipboard text synced in either direction.
 pub const MAX_CLIP: usize = 1 << 20;
-/// The history keeps this many recent copies, each up to HISTORY_TEXT bytes. Memory only:
-/// never written to disk, gone when spark-monitor stops.
-const HISTORY_LEN: usize = 12;
+/// Largest PNG image synced over clipboard (8 MB).
+pub const MAX_CLIP_IMG: usize = 8 << 20;
+/// The history keeps this many recent unpinned copies, each up to HISTORY_TEXT bytes.
+/// Memory only: never written to disk, gone when spark-monitor stops.
+const HISTORY_LEN: usize = 16;
 const HISTORY_TEXT: usize = 64 * 1024;
 
 /// A recent copy, on either side.
@@ -46,24 +50,60 @@ pub struct Copied {
     pub at: u64,
     /// "Spark", or the device that sent it.
     pub from: String,
+    pub pinned: bool,
 }
 
-static HISTORY: std::sync::Mutex<std::collections::VecDeque<Copied>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+static HISTORY: Mutex<std::collections::VecDeque<Copied>> = Mutex::new(std::collections::VecDeque::new());
+static PAUSED_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Remember a copy; the same text again moves to the top.
+pub fn pause_for(d: Duration) {
+    let mut g = PAUSED_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    *g = if d.is_zero() { None } else { Some(Instant::now() + d) };
+}
+
+pub fn paused_secs_left() -> u64 {
+    let g = PAUSED_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    g.and_then(|t| t.checked_duration_since(Instant::now())).map_or(0, |d| d.as_secs())
+}
+
+pub fn is_paused() -> bool {
+    paused_secs_left() > 0
+}
+
+/// Remember a copy; the same text again moves to the top (preserving pin state).
 fn remember(text: &Arc<str>, from: &str) {
-    if text.trim().is_empty() || text.len() > HISTORY_TEXT {
+    if is_paused() || text.trim().is_empty() || text.len() > HISTORY_TEXT {
         return;
     }
     let mut h = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    let was_pinned = h.iter().find(|c| *c.text == **text).is_some_and(|c| c.pinned);
     h.retain(|c| *c.text != **text);
-    h.push_front(Copied { text: text.to_string(), at: crate::alerts::now_ms(), from: from.to_string() });
-    h.truncate(HISTORY_LEN);
+    h.push_front(Copied { text: text.to_string(), at: crate::alerts::now_ms(), from: from.to_string(), pinned: was_pinned });
+    // Evict oldest unpinned entries first so pinned items stay.
+    while h.len() > HISTORY_LEN {
+        if let Some(i) = h.iter().rposition(|c| !c.pinned) {
+            h.remove(i);
+        } else {
+            h.pop_back();
+        }
+    }
 }
 
-/// Recent copies, newest first.
+/// Recent copies: pinned first, then newest first.
 pub fn history() -> Vec<Copied> {
-    HISTORY.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+    let h = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<Copied> = h.iter().cloned().collect();
+    out.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.at.cmp(&a.at)));
+    out
+}
+
+pub fn toggle_pin(at: u64) -> bool {
+    let mut h = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(item) = h.iter_mut().find(|c| c.at == at) {
+        item.pinned = !item.pinned;
+        return item.pinned;
+    }
+    false
 }
 
 pub fn clear_history() {
@@ -71,7 +111,14 @@ pub fn clear_history() {
 }
 
 enum Req {
-    Set(String, oneshot::Sender<()>),
+    SetText(String, oneshot::Sender<()>),
+    SetImage(Vec<u8>, oneshot::Sender<()>),
+    GetImage(oneshot::Sender<Option<Vec<u8>>>),
+}
+
+enum Ours {
+    Text(Vec<u8>),
+    Png(Vec<u8>),
 }
 
 #[derive(Clone)]
@@ -83,7 +130,7 @@ pub struct Clipboard {
     latest: Latest,
 }
 
-type Latest = Arc<std::sync::Mutex<Option<Arc<str>>>>;
+type Latest = Arc<Mutex<Option<Arc<str>>>>;
 
 impl Clipboard {
     pub fn start() -> Result<Self> {
@@ -119,10 +166,32 @@ impl Clipboard {
     pub async fn set(&self, text: String, from: &str) {
         remember(&Arc::from(text.as_str()), from);
         let (done, wait) = oneshot::channel();
-        if self.tx.send(Req::Set(text, done)).is_ok() {
+        if self.tx.send(Req::SetText(text, done)).is_ok() {
             self.waker.wake();
             let _ = tokio::time::timeout(Duration::from_millis(500), wait).await;
         }
+    }
+
+    /// Put a PNG image on the remote X11 clipboard so desktop apps can paste it directly.
+    pub async fn set_image(&self, png: Vec<u8>) {
+        if png.is_empty() || png.len() > MAX_CLIP_IMG {
+            return;
+        }
+        let (done, wait) = oneshot::channel();
+        if self.tx.send(Req::SetImage(png, done)).is_ok() {
+            self.waker.wake();
+            let _ = tokio::time::timeout(Duration::from_millis(500), wait).await;
+        }
+    }
+
+    /// Fetch a PNG image from the remote X11 clipboard if the current owner offers `image/png`.
+    pub async fn get_image(&self) -> Option<Vec<u8>> {
+        let (done, wait) = oneshot::channel();
+        if self.tx.send(Req::GetImage(done)).is_ok() {
+            self.waker.wake();
+            return tokio::time::timeout(Duration::from_secs(3), wait).await.ok()?.ok()?;
+        }
+        None
     }
 }
 
@@ -131,6 +200,7 @@ struct Atoms {
     utf8: Atom,
     targets: Atom,
     text: Atom,
+    png: Atom,
     incr: Atom,
     prop: Atom,
 }
@@ -140,6 +210,8 @@ struct Fetch {
     target: Atom,
     incr: Option<Vec<u8>>,
     started: Instant,
+    max_len: usize,
+    image_reply: Option<oneshot::Sender<Option<Vec<u8>>>>,
 }
 
 fn run(rx: &Receiver<Req>, waker: &sys::Waker, updates: &broadcast::Sender<Arc<str>>, latest: &Latest) -> Result<()> {
@@ -151,6 +223,7 @@ fn run(rx: &Receiver<Req>, waker: &sys::Waker, updates: &broadcast::Sender<Arc<s
         utf8: intern("UTF8_STRING")?,
         targets: intern("TARGETS")?,
         text: intern("TEXT")?,
+        png: intern("image/png")?,
         incr: intern("INCR")?,
         prop: intern("SPARK_MONITOR_CLIP")?,
     };
@@ -173,22 +246,43 @@ fn run(rx: &Receiver<Req>, waker: &sys::Waker, updates: &broadcast::Sender<Arc<s
     conn.flush()?;
     let xfd = conn.stream().as_raw_fd();
 
-    let mut ours: Option<Vec<u8>> = None;
+    let mut ours: Option<Ours> = None;
     let mut fetch: Option<Fetch> = None;
     let mut last_sent: Option<Vec<u8>> = None;
 
     loop {
         loop {
             match rx.try_recv() {
-                Ok(Req::Set(text, done)) => {
-                    let mut bytes = text.into_bytes();
-                    bytes.truncate(MAX_CLIP);
-                    *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(String::from_utf8_lossy(&bytes).into());
+                Ok(Req::SetText(text, done)) => {
+                    // Truncate on a valid UTF-8 char boundary so multi-byte characters are never split.
+                    let end = text.floor_char_boundary(MAX_CLIP.min(text.len()));
+                    let bytes = text.as_bytes()[..end].to_vec();
+                    *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::from(&text[..end]));
                     last_sent = Some(bytes.clone());
-                    ours = Some(bytes);
+                    ours = Some(Ours::Text(bytes));
                     conn.set_selection_owner(win, a.clipboard, x11rb::CURRENT_TIME)?;
                     conn.get_selection_owner(a.clipboard)?.reply()?; // round trip: it is in effect now
                     let _ = done.send(());
+                }
+                Ok(Req::SetImage(png, done)) => {
+                    ours = Some(Ours::Png(png));
+                    conn.set_selection_owner(win, a.clipboard, x11rb::CURRENT_TIME)?;
+                    conn.get_selection_owner(a.clipboard)?.reply()?;
+                    let _ = done.send(());
+                }
+                Ok(Req::GetImage(reply)) => {
+                    if let Some(Ours::Png(png)) = &ours {
+                        let _ = reply.send(Some(png.clone()));
+                    } else {
+                        conn.convert_selection(win, a.clipboard, a.png, a.prop, x11rb::CURRENT_TIME)?;
+                        fetch = Some(Fetch {
+                            target: a.png,
+                            incr: None,
+                            started: Instant::now(),
+                            max_len: MAX_CLIP_IMG,
+                            image_reply: Some(reply),
+                        });
+                    }
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
@@ -199,40 +293,62 @@ fn run(rx: &Receiver<Req>, waker: &sys::Waker, updates: &broadcast::Sender<Arc<s
                 Event::XfixesSelectionNotify(e) if e.selection == a.clipboard => {
                     if e.owner != win && e.owner != x11rb::NONE {
                         ours = None;
-                        conn.convert_selection(win, a.clipboard, a.utf8, a.prop, e.selection_timestamp)?;
-                        fetch = Some(Fetch { target: a.utf8, incr: None, started: Instant::now() });
+                        if !is_paused() && fetch.as_ref().is_none_or(|f| f.image_reply.is_none()) {
+                            conn.convert_selection(win, a.clipboard, a.utf8, a.prop, e.selection_timestamp)?;
+                            fetch = Some(Fetch {
+                                target: a.utf8,
+                                incr: None,
+                                started: Instant::now(),
+                                max_len: MAX_CLIP,
+                                image_reply: None,
+                            });
+                        }
                     }
                 }
                 Event::SelectionNotify(e) if e.requestor == win => {
-                    let Some(f) = fetch.as_mut() else { continue };
+                    let Some(mut f) = fetch.take() else { continue };
                     if e.property == x11rb::NONE {
-                        // No UTF-8 version: try plain STRING once.
-                        if f.target == a.utf8 {
+                        // No UTF-8 version: try plain STRING once (not for image fetches).
+                        if f.target == a.utf8 && f.image_reply.is_none() {
                             f.target = AtomEnum::STRING.into();
                             conn.convert_selection(win, a.clipboard, f.target, a.prop, e.time)?;
-                        } else {
-                            fetch = None;
+                            fetch = Some(f);
+                        } else if let Some(tx) = f.image_reply {
+                            let _ = tx.send(None);
                         }
                         continue;
                     }
-                    let reply = conn.get_property(true, win, a.prop, AtomEnum::ANY, 0, (MAX_CLIP / 4) as u32 + 1)?.reply()?;
+                    let reply = conn.get_property(true, win, a.prop, AtomEnum::ANY, 0, (f.max_len / 4) as u32 + 1)?.reply()?;
                     if reply.type_ == a.incr {
                         f.incr = Some(Vec::new()); // deleting the property started the transfer
-                    } else {
-                        let data = reply.value;
-                        fetch = None;
-                        deliver(data, &mut last_sent, updates, latest);
+                        fetch = Some(f);
+                    } else if reply.bytes_after == 0 {
+                        if let Some(tx) = f.image_reply {
+                            let _ = tx.send((!reply.value.is_empty()).then_some(reply.value));
+                        } else {
+                            deliver(reply.value, &mut last_sent, updates, latest);
+                        }
+                    } else if let Some(tx) = f.image_reply {
+                        let _ = tx.send(None);
                     }
                 }
                 Event::PropertyNotify(e) if e.window == win && e.atom == a.prop && e.state == Property::NEW_VALUE => {
-                    let Some(Fetch { incr: Some(buf), .. }) = fetch.as_mut() else { continue };
-                    let reply = conn.get_property(true, win, a.prop, AtomEnum::ANY, 0, (MAX_CLIP / 4) as u32 + 1)?.reply()?;
+                    let Some(f) = fetch.as_mut() else { continue };
+                    let Some(buf) = f.incr.as_mut() else { continue };
+                    let max_len = f.max_len;
+                    let reply = conn.get_property(true, win, a.prop, AtomEnum::ANY, 0, (max_len / 4) as u32 + 1)?.reply()?;
                     if reply.value.is_empty() {
                         let data = std::mem::take(buf);
-                        fetch = None;
-                        deliver(data, &mut last_sent, updates, latest);
-                    } else if buf.len() + reply.value.len() > MAX_CLIP {
-                        fetch = None; // too big; give up (the sender stops when we stop reading)
+                        let done = fetch.take();
+                        if let Some(tx) = done.and_then(|d| d.image_reply) {
+                            let _ = tx.send((!data.is_empty()).then_some(data));
+                        } else {
+                            deliver(data, &mut last_sent, updates, latest);
+                        }
+                    } else if buf.len() + reply.value.len() > max_len {
+                        if let Some(tx) = fetch.take().and_then(|d| d.image_reply) {
+                            let _ = tx.send(None);
+                        }
                     } else {
                         buf.extend_from_slice(&reply.value);
                     }
@@ -240,14 +356,23 @@ fn run(rx: &Receiver<Req>, waker: &sys::Waker, updates: &broadcast::Sender<Arc<s
                 Event::SelectionRequest(e) if e.owner == win => {
                     let prop = if e.property == x11rb::NONE { e.target } else { e.property };
                     let ok = match &ours {
-                        Some(_) if e.target == a.targets => {
+                        Some(Ours::Text(_)) if e.target == a.targets => {
                             let list = [a.targets, a.utf8, a.text, AtomEnum::STRING.into()];
                             conn.change_property32(PropMode::REPLACE, e.requestor, prop, AtomEnum::ATOM, &list)?;
                             true
                         }
-                        Some(data) if e.target == a.utf8 || e.target == a.text || e.target == u32::from(AtomEnum::STRING) => {
+                        Some(Ours::Png(_)) if e.target == a.targets => {
+                            let list = [a.targets, a.png];
+                            conn.change_property32(PropMode::REPLACE, e.requestor, prop, AtomEnum::ATOM, &list)?;
+                            true
+                        }
+                        Some(Ours::Text(data)) if e.target == a.utf8 || e.target == a.text || e.target == u32::from(AtomEnum::STRING) => {
                             let ty = if e.target == a.text { a.utf8 } else { e.target };
                             conn.change_property8(PropMode::REPLACE, e.requestor, prop, ty, data)?;
+                            true
+                        }
+                        Some(Ours::Png(data)) if e.target == a.png => {
+                            conn.change_property8(PropMode::REPLACE, e.requestor, prop, a.png, data)?;
                             true
                         }
                         _ => false,
@@ -267,8 +392,10 @@ fn run(rx: &Receiver<Req>, waker: &sys::Waker, updates: &broadcast::Sender<Arc<s
                 _ => {}
             }
         }
-        if fetch.as_ref().is_some_and(|f| f.started.elapsed() > Duration::from_secs(5)) {
-            fetch = None; // the owner never answered
+        if fetch.as_ref().is_some_and(|f| f.started.elapsed() > Duration::from_secs(5))
+            && let Some(tx) = fetch.take().and_then(|f| f.image_reply)
+        {
+            let _ = tx.send(None);
         }
         conn.flush()?;
         let timeout = fetch.as_ref().map(|_| Duration::from_millis(500));
@@ -278,7 +405,7 @@ fn run(rx: &Receiver<Req>, waker: &sys::Waker, updates: &broadcast::Sender<Arc<s
 }
 
 fn deliver(data: Vec<u8>, last_sent: &mut Option<Vec<u8>>, updates: &broadcast::Sender<Arc<str>>, latest: &Latest) {
-    if data.is_empty() || data.len() > MAX_CLIP || last_sent.as_ref() == Some(&data) {
+    if is_paused() || data.is_empty() || data.len() > MAX_CLIP || last_sent.as_ref() == Some(&data) {
         return;
     }
     let text: Arc<str> = String::from_utf8_lossy(&data).into();

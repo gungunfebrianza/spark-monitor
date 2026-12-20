@@ -101,6 +101,13 @@ impl PhoneScreen {
         let dir = state_dir();
         std::fs::create_dir_all(&dir)?;
         let mut procs = Vec::new();
+        let cleanup_on_err = |procs: &mut Vec<Child>| {
+            for p in procs.iter().rev() {
+                if let Some(pid) = p.id() {
+                    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                }
+            }
+        };
 
         let xvfb = tokio::process::Command::new("Xvfb")
             .args([&display, "-screen", "0", &format!("{WIDTH}x{HEIGHT}x24"), "-nolisten", "tcp", "-dpi", "96", "+extension", "RANDR"])
@@ -118,53 +125,86 @@ impl PhoneScreen {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         if !sock.exists() {
+            cleanup_on_err(&mut procs);
             bail!("the virtual screen did not start");
         }
 
         // Its own D-Bus session, so apps (gnome-terminal, Files…) start a copy on this screen
         // instead of opening a window on the real one. Apps it starts inherit the scaling.
-        let mut dbus = tokio::process::Command::new("dbus-daemon")
+        let mut dbus = match tokio::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--print-address=1"])
             .envs(app_env(&display, None))
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .context("cannot start dbus-daemon")?;
+            .context("cannot start dbus-daemon")
+        {
+            Ok(d) => d,
+            Err(e) => {
+                cleanup_on_err(&mut procs);
+                return Err(e);
+            }
+        };
         let mut out = tokio::io::BufReader::new(dbus.stdout.take().context("dbus output")?);
         let mut addr = String::new();
-        tokio::time::timeout(Duration::from_secs(5), tokio::io::AsyncBufReadExt::read_line(&mut out, &mut addr))
+        if let Err(e) = tokio::time::timeout(Duration::from_secs(5), tokio::io::AsyncBufReadExt::read_line(&mut out, &mut addr))
             .await
-            .context("dbus-daemon did not answer")??;
+            .context("dbus-daemon did not answer")
+            .and_then(|r| r.map_err(Into::into))
+        {
+            procs.push(dbus);
+            cleanup_on_err(&mut procs);
+            return Err(e);
+        }
         let addr = addr.trim().to_string();
         procs.push(dbus);
 
         let rc = dir.join("openbox-rc.xml");
-        std::fs::write(&rc, OPENBOX_RC)?;
-        procs.push(
-            tokio::process::Command::new("openbox")
-                .args(["--config-file", &rc.to_string_lossy()])
-                .envs(app_env(&display, Some(&addr)))
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .context("cannot start openbox")?,
-        );
+        if let Err(e) = crate::persist::atomic_write(&rc, OPENBOX_RC.as_bytes(), 0o644) {
+            cleanup_on_err(&mut procs);
+            return Err(e);
+        }
+        match tokio::process::Command::new("openbox")
+            .args(["--config-file", &rc.to_string_lossy()])
+            .envs(app_env(&display, Some(&addr)))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("cannot start openbox")
+        {
+            Ok(ob) => procs.push(ob),
+            Err(e) => {
+                cleanup_on_err(&mut procs);
+                return Err(e);
+            }
+        }
 
         // a free loopback port for the phone screen's own server
-        let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+        let port = match std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()) {
+            Ok(a) => a.port(),
+            Err(e) => {
+                cleanup_on_err(&mut procs);
+                return Err(e.into());
+            }
+        };
         let exe = std::env::current_exe().context("own executable")?;
-        procs.push(
-            tokio::process::Command::new(exe)
-                .args(["--child", "--listen", &format!("127.0.0.1:{port}"), "--token", &self.token])
-                .envs(app_env(&display, Some(&addr)))
-                .env("SPARK_MONITOR_PHONE_DISPLAY", &display)
-                .stdout(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .context("cannot start the phone screen server")?,
-        );
+        match tokio::process::Command::new(exe)
+            .args(["--child", "--listen", &format!("127.0.0.1:{port}"), "--token", &self.token])
+            .envs(app_env(&display, Some(&addr)))
+            .env("SPARK_MONITOR_PHONE_DISPLAY", &display)
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("cannot start the phone screen server")
+        {
+            Ok(ch) => procs.push(ch),
+            Err(e) => {
+                cleanup_on_err(&mut procs);
+                return Err(e);
+            }
+        }
         for _ in 0..50 {
             if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
                 break;

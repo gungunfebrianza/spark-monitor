@@ -19,15 +19,10 @@ use axum::{
 use futures_util::StreamExt;
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
-use x11rb::{
-    connection::Connection,
-    protocol::xproto::{ConnectionExt as _, ImageFormat},
-};
 
 use crate::{
     App, doctor, monitor, shell, windows,
     auth::{Ticket, Who},
-    grab::Grabber,
     guard,
     screenwatch::{self as watch, Region},
 };
@@ -227,40 +222,19 @@ async fn save_upload(dir: &Path, name: &str, body: Body) -> Result<PathBuf> {
     result
 }
 
-/// A lossless PNG of the remote screen.
+/// A lossless PNG of the remote screen, served via the shared MIT-SHM pixel hub.
 pub async fn screenshot(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
     if !authorized(&app, &headers, &q).await {
         return err(StatusCode::UNAUTHORIZED, "bad token");
     }
-    match tokio::task::spawn_blocking(grab_png).await {
+    let cap = app.capture.clone();
+    match tokio::task::spawn_blocking(move || cap.grab(None)?.png()).await {
         Ok(Ok(png)) => {
             ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-store")], png).into_response()
         }
         Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
-}
-
-fn grab_png() -> Result<Vec<u8>> {
-    let (conn, screen) = x11rb::connect(None)?;
-    let root = conn.setup().roots[screen].root;
-    let g = conn.get_geometry(root)?.reply()?;
-    let img = conn.get_image(ImageFormat::Z_PIXMAP, root, 0, 0, g.width, g.height, !0)?.reply()?;
-    let (w, h) = (g.width as usize, g.height as usize);
-    if img.data.len() < w * h * 4 {
-        anyhow::bail!("unexpected image format");
-    }
-    let mut rgb = Vec::with_capacity(w * h * 3);
-    for px in img.data.chunks_exact(4).take(w * h) {
-        rgb.extend_from_slice(&[px[2], px[1], px[0]]);
-    }
-    let mut out = Vec::new();
-    let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
-    enc.set_color(png::ColorType::Rgb);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.set_compression(png::Compression::Fast);
-    enc.write_header()?.write_image_data(&rgb)?;
-    Ok(out)
 }
 
 fn hostname() -> String {
@@ -661,6 +635,64 @@ pub async fn ticket(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q
     Json(json!({ "ticket": ticket })).into_response()
 }
 
+/// All visible top-level windows (for command palette search).
+pub async fn window_list(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    match tokio::task::spawn_blocking(windows::list).await {
+        Ok(Ok(list)) => Json(json!({ "list": list })).into_response(),
+        Ok(Err(e)) => err(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "failed"),
+    }
+}
+
+/// Timeline events and running Seedreel jobs (for Time Machine, command palette, and status pills).
+pub async fn events_list(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    Json(json!({
+        "events": app.hub.timeline_events(),
+        "seedreel": app.seedreel.running().into_iter().map(|j| json!({ "id": j.id, "label": j.label(), "pid": j.pid })).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub struct StopProcReq {
+    pid: u32,
+    start: u64,
+}
+
+/// Safely stop a non-protected user process from the Monitor panel (uses pidfd + protected() check).
+pub async fn proc_stop(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, Json(r): Json<StopProcReq>) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    match tokio::task::spawn_blocking(move || guard::stop_process(r.pid, r.start)).await {
+        Ok(Ok(name)) => Json(json!({ "ok": true, "name": name })).into_response(),
+        Ok(Err(e)) => err(StatusCode::CONFLICT, format!("{e:#}")),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "failed"),
+    }
+}
+
+/// Time-limited ticketed cropped JPEG attached to a "Tell me when..." phone alert.
+/// Uses `peek_watch_snap` (read-only, 30 min TTL) so ntfy notification preview + tap both succeed.
+pub async fn watch_snap(State(app): State<Arc<App>>, headers: HeaderMap, UrlPath(ticket): UrlPath<String>) -> Response {
+    let name = match app.auth.peek_watch_snap(&ticket) {
+        Some(n) if app.tailnet.allowed(&headers).await => n,
+        _ => return err(StatusCode::UNAUTHORIZED, "this snapshot link has expired"),
+    };
+    let Some(safe) = safe_name(&name) else {
+        return err(StatusCode::BAD_REQUEST, "bad snapshot");
+    };
+    match tokio::fs::read(watch::watch_snap_dir().join(safe)).await {
+        Ok(b) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "private, no-store")], b).into_response(),
+        Err(_) => err(StatusCode::NOT_FOUND, "snapshot expired"),
+    }
+}
+
 /// Follow a window: the one under a screen point, where one is now, or the active one.
 pub async fn window_at(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
     if !authorized(&app, &headers, &q).await {
@@ -716,7 +748,8 @@ pub async fn shell_ws(
     };
     let dim = |k: &str, d: u16| q.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
     let (cols, rows) = (dim("cols", 80), dim("rows", 24));
-    ws.on_upgrade(move |sock| shell::session(sock, name, cols, rows))
+    let persist = q.get("persist").is_some_and(|v| v == "1" || v == "true");
+    ws.on_upgrade(move |sock| shell::session(sock, name, cols, rows, persist))
 }
 
 /// A button on a phone alert. The ticket is the permission; the request must still come from
@@ -765,13 +798,40 @@ pub async fn act(State(app): State<Arc<App>>, headers: HeaderMap, UrlPath(t): Ur
             app.alerts.snooze(kind, std::time::Duration::from_secs(3600));
             format!("{kind} alerts quiet for an hour")
         }
+        (Some("seedreel"), Some("cancel"), Some(job_id)) => {
+            match app.seedreel.cancel_job(job_id).await {
+                Ok(()) => {
+                    let _ = app.alerts.send("Cancelled Seedreel job", &format!("Asked Seedreel to cancel job {job_id}."), 3, &["white_check_mark"], None).await;
+                    format!("cancelled seedreel job {job_id}")
+                }
+                Err(e) => {
+                    let _ = app.alerts.send("Could not cancel Seedreel job", &format!("{e:#}"), 3, &["information_source"], None).await;
+                    format!("{e:#}")
+                }
+            }
+        }
+        (Some("watch"), Some("rearm"), Some(id)) => match app.watcher.rearm(id) {
+            Some(r) => {
+                let _ = app.alerts.send("Watching again", &format!("Re-armed watch: {}", if r.label.is_empty() { "marked area" } else { &r.label }), 3, &["eyes"], None).await;
+                "re-armed watch".into()
+            }
+            None => "watch no longer available".into(),
+        },
         (Some("kick"), Some(name), None) => {
             let ids: Vec<u64> = app.clients().map.iter().filter(|(_, c)| c.name == name).map(|(id, _)| *id).collect();
             let n = ids.len();
             ids.into_iter().for_each(|id| {
                 app.kick(id);
             });
-            format!("{n} disconnected")
+            // Also revoke device keys matching that name so it cannot simply reconnect.
+            let mut revoked = 0usize;
+            for k in app.auth.keys() {
+                if k.name == name && app.auth.revoke(&k.id) {
+                    revoked += 1;
+                }
+            }
+            let _ = app.alerts.send("Device disconnected", &format!("Disconnected {name} ({n} session(s), {revoked} key(s) forgotten)."), 3, &["shield"], None).await;
+            format!("{n} disconnected, {revoked} revoked")
         }
         _ => return err(StatusCode::BAD_REQUEST, "unknown action"),
     };
@@ -797,16 +857,18 @@ pub async fn settings_get(State(app): State<Arc<App>>, headers: HeaderMap, Query
     .into_response()
 }
 
-pub async fn settings_put(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, Json(mut s): Json<guard::Settings>) -> Response {
+pub async fn settings_put(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, Json(patch): Json<guard::SettingsPatch>) -> Response {
     if !authorized(&app, &headers, &q).await {
         return err(StatusCode::UNAUTHORIZED, "bad token");
     }
+    let old = app.guard.settings();
+    let mut s = old.clone();
+    s.apply_patch(patch);
     s.lock_after_min = s.lock_after_min.clamp(1, 120);
     s.replay_hours = s.replay_hours.clamp(1, 48);
     if s.guard_gb > 0 {
         s.guard_gb = s.guard_gb.clamp(8, 4096);
     }
-    let old = app.guard.settings();
     if old.memory_guard != s.memory_guard || old.guard_gb != s.guard_gb {
         let g = s.clone();
         if let Ok(Err(e)) = tokio::task::spawn_blocking(move || guard::apply_memory_guard(&g)).await {
@@ -846,7 +908,7 @@ pub async fn open_url(State(app): State<Arc<App>>, headers: HeaderMap, Query(q):
         return err(StatusCode::UNAUTHORIZED, "bad token");
     }
     let Some(url) = web_link(&r.url) else { return err(StatusCode::BAD_REQUEST, "only web links (http or https) can be opened") };
-    match std::process::Command::new("xdg-open")
+    match tokio::process::Command::new("xdg-open")
         .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -854,20 +916,22 @@ pub async fn open_url(State(app): State<Arc<App>>, headers: HeaderMap, Query(q):
         .spawn()
     {
         Ok(mut child) => {
-            // Reap it in the background; xdg-open hands the link to the browser and exits.
-            std::thread::spawn(move || child.wait());
+            // Reap asynchronously without tying up an OS thread.
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
             Json(json!({ "ok": true })).into_response()
         }
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot run xdg-open: {e}")),
     }
 }
 
-/// Recent copies on either side, newest first (memory only).
+/// Recent copies on either side, newest first (memory only), plus clipboard pause status.
 pub async fn clip_history(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
     if !authorized(&app, &headers, &q).await {
         return err(StatusCode::UNAUTHORIZED, "bad token");
     }
-    Json(json!({ "list": crate::clipboard::history() })).into_response()
+    Json(json!({ "list": crate::clipboard::history(), "pausedSecs": crate::clipboard::paused_secs_left() })).into_response()
 }
 
 pub async fn clip_history_clear(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
@@ -876,6 +940,109 @@ pub async fn clip_history_clear(State(app): State<Arc<App>>, headers: HeaderMap,
     }
     crate::clipboard::clear_history();
     Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub struct ClipPinReq {
+    at: u64,
+}
+
+pub async fn clip_pin(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, Json(r): Json<ClipPinReq>) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    let pinned = crate::clipboard::toggle_pin(r.at);
+    Json(json!({ "pinned": pinned, "list": crate::clipboard::history() })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub struct ClipPauseReq {
+    seconds: u64,
+}
+
+pub async fn clip_pause(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, Json(r): Json<ClipPauseReq>) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    crate::clipboard::pause_for(std::time::Duration::from_secs(r.seconds.min(3600)));
+    Json(json!({ "pausedSecs": crate::clipboard::paused_secs_left() })).into_response()
+}
+
+/// Copy a PNG image from the remote X11 clipboard.
+pub async fn clip_image_get(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    let Some(cb) = &app.clipboard else { return err(StatusCode::SERVICE_UNAVAILABLE, "clipboard off") };
+    match cb.get_image().await {
+        Some(png) => ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-store")], png).into_response(),
+        None => err(StatusCode::NOT_FOUND, "no PNG image on Spark clipboard"),
+    }
+}
+
+/// Put a PNG image from the browser onto the remote X11 clipboard.
+pub async fn clip_image_set(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, body: axum::body::Bytes) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    let Some(cb) = &app.clipboard else { return err(StatusCode::SERVICE_UNAVAILABLE, "clipboard off") };
+    if body.len() < 8 || &body[..8] != b"\x89PNG\r\n\x1a\n" {
+        return err(StatusCode::BAD_REQUEST, "expected PNG image");
+    }
+    cb.set_image(body.to_vec()).await;
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub struct BrightnessReq {
+    brightness: u8,
+}
+
+pub async fn monitor_brightness(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, Json(r): Json<BrightnessReq>) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    let a = app.clone();
+    match tokio::task::spawn_blocking(move || a.monitor.set_brightness(r.brightness)).await {
+        Ok(Ok(b)) => Json(json!({ "brightness": b })).into_response(),
+        Ok(Err(e)) => err(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct PowerReq {
+    on: bool,
+}
+
+pub async fn monitor_power(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, Json(r): Json<PowerReq>) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    let a = app.clone();
+    match tokio::task::spawn_blocking(move || a.monitor.set_power(r.on)).await {
+        Ok(Ok(())) => Json(json!({ "ok": true, "on": r.on })).into_response(),
+        Ok(Err(e)) => err(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// Lightweight status bridge for the Phone Screen (/phone/) so it stays aware of the main Spark's
+/// lock state, crash state, recent alerts, and Seedreel jobs.
+pub async fn phone_status(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
+    if !authorized(&app, &headers, &q).await {
+        return err(StatusCode::UNAUTHORIZED, "bad token");
+    }
+    let h = app.hub.clone();
+    let locked = tokio::task::spawn_blocking(move || h.is_locked()).await.unwrap_or(false);
+    let last_stat = app.hub.coarse_samples().last().cloned();
+    Json(json!({
+        "locked": locked,
+        "crashed": app.crashed.load(std::sync::atomic::Ordering::Relaxed),
+        "seedreel": app.seedreel.running().len(),
+        "stat": last_stat,
+    }))
+    .into_response()
 }
 
 /// A share that reached the server: the service worker was not running yet. Back to the page.
@@ -950,6 +1117,7 @@ pub async fn lock_post(State(app): State<Arc<App>>, headers: HeaderMap, Query(q)
     match res {
         Ok(Ok(())) => {
             let locked = tokio::task::spawn_blocking(guard::locked).await.unwrap_or(false);
+            app.hub.set_locked(locked);
             app.broadcast(json!({ "t": "lock", "locked": locked }));
             Json(json!({ "locked": locked })).into_response()
         }
@@ -987,7 +1155,14 @@ pub async fn replay_list(State(app): State<Arc<App>>, headers: HeaderMap, Query(
     if !authorized(&app, &headers, &q).await {
         return err(StatusCode::UNAUTHORIZED, "bad token");
     }
-    Json(json!({ "frames": watch::replay_frames() })).into_response()
+    let (frames, deltas) = app.watcher.replay_with_deltas();
+    Json(json!({
+        "frames": frames,
+        "deltas": deltas,
+        "events": app.hub.timeline_events(),
+        "stats": app.hub.coarse_samples(),
+    }))
+    .into_response()
 }
 
 pub async fn replay_frame(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q, UrlPath(t): UrlPath<u64>) -> Response {
@@ -1013,17 +1188,17 @@ fn snaps_dir() -> PathBuf {
 }
 
 /// A screenshot saved on the Spark, for "Ask Claude about this screen": Spark Deck hands the
-/// file to Claude. The last 20 are kept.
+/// file to Claude. The last 20 are kept. Served via the shared MIT-SHM pixel hub.
 pub async fn snap(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q) -> Response {
     if !authorized(&app, &headers, &q).await {
         return err(StatusCode::UNAUTHORIZED, "bad token");
     }
-    let r = tokio::task::spawn_blocking(|| -> Result<PathBuf> {
-        let png = Grabber::new()?.grab(None)?.png()?;
+    let cap = app.capture.clone();
+    let r = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        let png = cap.grab(None)?.png()?;
         let dir = snaps_dir();
-        std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("screen-{}.png", crate::alerts::now_ms()));
-        std::fs::write(&path, png)?;
+        crate::persist::atomic_write(&path, &png, 0o644)?;
         let mut old: Vec<PathBuf> = std::fs::read_dir(&dir)?.flatten().map(|e| e.path()).collect();
         old.sort();
         for p in old.iter().rev().skip(20) {
@@ -1045,7 +1220,8 @@ pub async fn thumb(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q)
         return err(StatusCode::UNAUTHORIZED, "bad token");
     }
     let w = q.get("w").and_then(|w| w.parse::<usize>().ok()).unwrap_or(480).clamp(120, 960);
-    let r = tokio::task::spawn_blocking(move || Grabber::new()?.grab(None)?.shrink(w).jpeg(70)).await;
+    let cap = app.capture.clone();
+    let r = tokio::task::spawn_blocking(move || cap.grab(None)?.shrink(w).jpeg(70)).await;
     match r {
         Ok(Ok(jpg)) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-store")], jpg).into_response(),
         Ok(Err(e)) => err(StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")),

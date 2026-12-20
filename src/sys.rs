@@ -57,3 +57,24 @@ pub fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
         .or_else(|| p.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "unknown panic".into())
 }
+
+/// A kernel file descriptor referring to a specific process instance (Linux 5.3+),
+/// immune to PID reuse races when sending signals.
+pub struct PidFd(OwnedFd);
+
+impl PidFd {
+    pub fn open(pid: u32) -> Option<Self> {
+        // SAFETY: pidfd_open takes a pid_t and flags (0 = non-nonblocking, CLOEXEC by default in kernel).
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) } as RawFd;
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: fd is a fresh descriptor returned by pidfd_open.
+        Some(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    pub fn send_signal(&self, sig: libc::c_int) -> bool {
+        // SAFETY: valid pidfd, null siginfo_t, flags = 0.
+        unsafe { libc::syscall(libc::SYS_pidfd_send_signal, self.0.as_raw_fd(), sig, std::ptr::null::<libc::siginfo_t>(), 0u32) == 0 }
+    }
+}

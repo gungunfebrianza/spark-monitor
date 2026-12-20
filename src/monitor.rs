@@ -34,6 +34,8 @@ pub struct Info {
     pub inputs: Vec<Input>,
     /// The input the monitor says it shows, when it reports one of its own codes.
     pub current: Option<u8>,
+    /// Current brightness 0..=100 (VCP 0x10), when supported by the monitor.
+    pub brightness: Option<u8>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -48,7 +50,7 @@ fn path() -> PathBuf {
 }
 
 fn load() -> Saved {
-    std::fs::read(path()).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default()
+    crate::persist::load_json_or_default(&path())
 }
 
 /// Your names for the monitor's inputs: (input code, name).
@@ -113,6 +115,19 @@ fn parse_current(text: &str) -> Option<u8> {
     u8::from_str_radix(v.trim_start_matches('x').trim_start_matches("0x"), 16).ok()
 }
 
+/// `ddcutil getvcp 10 --terse`: "VCP 10 C 75 100" -> percentage 0..=100.
+fn parse_brightness(text: &str) -> Option<u8> {
+    let f: Vec<&str> = text.split_whitespace().collect();
+    if f.len() >= 5 && f[0] == "VCP" {
+        let cur: f64 = f[3].parse().ok()?;
+        let max: f64 = f[4].parse().ok()?;
+        if max > 0.0 {
+            return Some(((cur / max) * 100.0).round().clamp(0.0, 100.0) as u8);
+        }
+    }
+    None
+}
+
 pub struct Monitor {
     cache: Mutex<Option<(Instant, Info)>>,
 }
@@ -141,7 +156,7 @@ impl Monitor {
                     // The monitor didn't list them: the usual two HDMI inputs.
                     inputs = vec![Input { code: 0x11, name: "HDMI-1".into(), label: None }, Input { code: 0x12, name: "HDMI-2".into(), label: None }];
                 }
-                Info { model, bus, inputs, current: None }
+                Info { model, bus, inputs, current: None, brightness: None }
             }
         };
         let labels = load().labels;
@@ -153,8 +168,29 @@ impl Monitor {
             .ok()
             .and_then(|t| parse_current(&t))
             .filter(|c| info.inputs.iter().any(|i| i.code == *c));
+        // Best-effort brightness (VCP 0x10); ignored if unsupported by monitor or stand-in.
+        info.brightness = ddcutil(&["--bus", &info.bus.to_string(), "getvcp", "10", "--terse"]).ok().and_then(|t| parse_brightness(&t));
         *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), info.clone()));
         Ok(info)
+    }
+
+    /// Set monitor brightness 0..=100 over DDC/CI (VCP 0x10).
+    pub fn set_brightness(&self, pct: u8) -> Result<u8> {
+        let pct = pct.min(100);
+        let mut info = self.info(false)?;
+        ddcutil(&["--bus", &info.bus.to_string(), "setvcp", "10", &pct.to_string()]).context("could not set monitor brightness")?;
+        info.brightness = Some(pct);
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), info));
+        Ok(pct)
+    }
+
+    /// Put the physical monitor into standby (false -> VCP 0xD6 = 0x04) or wake it (true -> 0x01).
+    pub fn set_power(&self, on: bool) -> Result<()> {
+        let info = self.info(false)?;
+        let code = if on { "0x01" } else { "0x04" };
+        ddcutil(&["--bus", &info.bus.to_string(), "setvcp", "D6", code])
+            .with_context(|| if on { "could not wake monitor" } else { "could not put monitor in standby" })?;
+        Ok(())
     }
 
     /// Show another input (blocking).
@@ -182,11 +218,7 @@ impl Monitor {
                 saved.labels.insert(code.to_string(), label);
             }
         }
-        let p = path();
-        if let Some(dir) = p.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(&p, serde_json::to_vec_pretty(&saved)?)?;
+        crate::persist::atomic_write(&path(), &serde_json::to_vec_pretty(&saved)?, 0o644)?;
         Ok(())
     }
 }
@@ -204,5 +236,8 @@ mod tests {
         assert_eq!(parse_inputs(caps), vec![(0x11, "HDMI-1".into()), (0x12, "HDMI-2".into()), (0x0f, "DisplayPort-1".into())]);
         assert_eq!(parse_current("VCP 60 SNC x12\n"), Some(0x12));
         assert_eq!(parse_current(""), None);
+        assert_eq!(parse_brightness("VCP 10 C 75 100\n"), Some(75));
+        assert_eq!(parse_brightness("VCP 10 C 50 200\n"), Some(25));
+        assert_eq!(parse_brightness(""), None);
     }
 }

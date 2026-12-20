@@ -2,20 +2,124 @@
 //! PulseAudio/PipeWire "monitor") and encodes Opus, or sends raw PCM to
 //! browsers without an Opus decoder.
 //!
+//! One shared `AudioHub` deduplicates `ffmpeg` across multiple listening viewers:
+//! started on the first listener, stopped automatically when the last listener leaves.
+//!
 //! Messages: text {"t":"audio","codec":"opus"|"pcm","rate":48000,"ch":2}
 //!           [6] packet (one Opus packet, or 20 ms of s16le stereo)
 
+use std::sync::{Arc, Mutex};
+
 use anyhow::{Context, Result, bail};
 use axum::extract::ws::Message;
-use tokio::{io::AsyncReadExt, process::Command, sync::mpsc::Sender};
+use tokio::{
+    io::AsyncReadExt,
+    process::Command,
+    sync::{Notify, broadcast, mpsc::Sender},
+};
 
 const MSG_AUDIO: u8 = 6;
 const RATE: u32 = 48_000;
 /// 20 ms of 16-bit stereo.
 const PCM_CHUNK: usize = (RATE as usize / 50) * 2 * 2;
+const MAX_OGG_BUF: usize = 2 << 20;
 
-/// Stream until the client goes away (the future is dropped, which kills ffmpeg) or capture fails.
-pub async fn stream(out: Sender<Message>, opus: bool) -> Result<()> {
+#[derive(Clone)]
+enum AudioItem {
+    Packet(Message),
+    Error(String),
+}
+
+struct Shared {
+    tx: broadcast::Sender<AudioItem>,
+    wake_check: Arc<Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+struct WakeOnDrop(Arc<Notify>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+/// Owns the broadcast receiver and a trailing `WakeOnDrop`: Rust drops fields in declaration
+/// order, so `rx` ALWAYS drops (decrementing `receiver_count`) before `_wake` notifies
+/// `capture_loop` — even if the spawned task is aborted before its first poll.
+struct Sub {
+    rx: broadcast::Receiver<AudioItem>,
+    _wake: WakeOnDrop,
+}
+
+impl Sub {
+    /// Taking `&mut self` ensures Rust 2024 captures the entire `Sub` (both `rx` and `_wake`),
+    /// never splitting off `_wake` via disjoint field capture.
+    async fn recv(&mut self) -> Result<AudioItem, broadcast::error::RecvError> {
+        self.rx.recv().await
+    }
+}
+
+/// Shared audio broadcaster: at most one ffmpeg process per codec (Opus / PCM),
+/// automatically stopped as soon as the last subscriber drops (even during silence).
+#[derive(Default)]
+pub struct AudioHub {
+    opus: Mutex<Option<Shared>>,
+    pcm: Mutex<Option<Shared>>,
+}
+
+impl AudioHub {
+    /// Subscribe a viewer to desktop audio. Returns a task handle that forwards packets
+    /// to `out` (and errors to `misc`) until aborted or the viewer disconnects.
+    pub fn subscribe(&self, opus: bool, out: Sender<Message>, misc: Sender<Message>) -> tokio::task::JoinHandle<()> {
+        let slot = if opus { &self.opus } else { &self.pcm };
+        let mut sub = {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let alive = guard.as_ref().is_some_and(|s| !s.task.is_finished());
+            if !alive {
+                let (tx, _) = broadcast::channel::<AudioItem>(32);
+                let wake_check = Arc::new(Notify::new());
+                let (tx_run, wake_run) = (tx.clone(), wake_check.clone());
+                let task = tokio::spawn(async move {
+                    if let Err(e) = capture_loop(tx_run.clone(), wake_run, opus).await {
+                        eprintln!("audio: {e:#}");
+                        let _ = tx_run.send(AudioItem::Error(format!("{e:#}")));
+                    }
+                });
+                *guard = Some(Shared { tx, wake_check, task });
+            }
+            let s = guard.as_ref().expect("just created");
+            Sub { rx: s.tx.subscribe(), _wake: WakeOnDrop(s.wake_check.clone()) }
+        };
+
+        tokio::spawn(async move {
+            let info = serde_json::json!({ "t": "audio", "codec": if opus { "opus" } else { "pcm" }, "rate": RATE, "ch": 2 });
+            if out.send(Message::Text(info.to_string().into())).await.is_err() {
+                return;
+            }
+            loop {
+                match sub.recv().await {
+                    Ok(AudioItem::Packet(m)) => {
+                        // Late audio is useless: drop rather than queue behind a slow link.
+                        match out.try_send(m) {
+                            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                            Err(_) => return,
+                        }
+                    }
+                    Ok(AudioItem::Error(err)) => {
+                        let _ = misc.try_send(Message::Text(serde_json::json!({ "t": "audio", "error": err }).to_string().into()));
+                        return;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        })
+    }
+}
+
+/// Capture from PulseAudio/PipeWire until all subscribers disconnect or ffmpeg exits.
+async fn capture_loop(tx: broadcast::Sender<AudioItem>, wake_check: Arc<Notify>, opus: bool) -> Result<()> {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
         // Small capture fragments keep latency low.
@@ -36,14 +140,23 @@ pub async fn stream(out: Sender<Message>, opus: bool) -> Result<()> {
         .context("cannot start ffmpeg for audio")?;
     let mut stdout = child.stdout.take().context("no ffmpeg stdout")?;
 
-    let info = serde_json::json!({ "t": "audio", "codec": if opus { "opus" } else { "pcm" }, "rate": RATE, "ch": 2 });
-    out.send(Message::Text(info.to_string().into())).await?;
-
     let mut ogg = Ogg::default();
     let mut pcm = Vec::new();
     let mut buf = vec![0u8; 16 * 1024];
     loop {
-        let n = stdout.read(&mut buf).await?;
+        if tx.receiver_count() == 0 {
+            return Ok(()); // last listener left; kill_on_drop terminates ffmpeg
+        }
+        let n = tokio::select! {
+            biased;
+            _ = wake_check.notified() => {
+                if tx.receiver_count() == 0 {
+                    return Ok(());
+                }
+                continue;
+            }
+            r = stdout.read(&mut buf) => r?,
+        };
         if n == 0 {
             let status = child.wait().await?;
             bail!("audio capture stopped ({status}); is there an audio output device?");
@@ -62,10 +175,8 @@ pub async fn stream(out: Sender<Message>, opus: bool) -> Result<()> {
             let mut msg = Vec::with_capacity(p.len() + 1);
             msg.push(MSG_AUDIO);
             msg.extend_from_slice(&p);
-            // Late audio is useless: drop it rather than queue behind a slow link.
-            match out.try_send(Message::Binary(msg.into())) {
-                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
-                Err(_) => return Ok(()),
+            if tx.send(AudioItem::Packet(Message::Binary(msg.into()))).is_err() {
+                return Ok(()); // no listeners left
             }
         }
     }
@@ -80,6 +191,10 @@ struct Ogg {
 
 impl Ogg {
     fn push(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
+        if self.buf.len() + data.len() > MAX_OGG_BUF {
+            self.buf.clear();
+            self.partial.clear();
+        }
         self.buf.extend_from_slice(data);
         let mut packets = Vec::new();
         loop {
@@ -151,5 +266,23 @@ mod tests {
             got.extend(ogg.push(chunk));
         }
         assert_eq!(got, vec![vec![1, 2, 3], big]);
+    }
+
+    #[tokio::test]
+    async fn sub_guard_notifies_after_receiver_drops() {
+        let (tx, _) = broadcast::channel::<AudioItem>(4);
+        let wake = Arc::new(Notify::new());
+        let mut sub = Sub { rx: tx.subscribe(), _wake: WakeOnDrop(wake.clone()) };
+        assert_eq!(tx.receiver_count(), 1);
+        let h = tokio::spawn(async move {
+            let _ = sub.recv().await;
+        });
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        // Aborting even before the task's first poll must drop `rx` first and then fire `wake`.
+        h.abort();
+        tokio::time::timeout(std::time::Duration::from_secs(1), notified).await.expect("wake fired");
+        assert_eq!(tx.receiver_count(), 0);
     }
 }

@@ -2,9 +2,10 @@
 //!
 //! * JPEG through libjpeg-turbo (built from source by the `turbojpeg` crate, with NEON on ARM):
 //!   about twice as fast as a pure-Rust encoder on the Spark, same size.
+//! * Solid-fill fast path for 1-colour tiles/runs: 4 bytes `[0x00, R, G, B]`, zero decode.
 //! * Lossless indexed PNG for areas with few colours (text on a plain background, icons, UI
 //!   chrome): sharp at once, usually several times smaller than JPEG, and never needs the
-//!   "send it again sharp" pass.
+//!   "send it again sharp" pass. Uses stack-allocated open-addressed hashing for O(1) lookup.
 
 use std::cell::RefCell;
 
@@ -43,10 +44,60 @@ pub fn jpeg(px: &[u8], w: usize, h: usize, pitch: usize, layout: Layout, quality
     })
 }
 
+#[inline]
+fn color_hash(c: u32) -> usize {
+    (c.wrapping_mul(0x9e37_79b1) >> 23) as usize & 511
+}
+
+/// Fast check: if every pixel in the `w`x`h` BGRX area has the exact same colour, returns
+/// `[R, G, B]`. Otherwise `None` on the first differing pixel.
+pub fn solid_color(px: &[u8], pitch: usize, x: usize, w: usize, h: usize) -> Option<[u8; 3]> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let o0 = x * 4;
+    let first = u32::from_le_bytes([px[o0], px[o0 + 1], px[o0 + 2], 0]);
+    for r in 0..h {
+        let row = &px[r * pitch + o0..][..w * 4];
+        for p in row.as_chunks::<4>().0 {
+            let c = u32::from_le_bytes([p[0], p[1], p[2], 0]);
+            if c != first {
+                return None;
+            }
+        }
+    }
+    let b = first.to_le_bytes();
+    Some([b[2], b[1], b[0]])
+}
+
 /// The distinct colours (as 0x00RRGGBB-ish keys of the BGRX bytes) of a `w`x`h` BGRX area,
-/// or None once there are more than `max`. Cheap on text: runs of one colour are skipped.
+/// or None once there are more than `max`. Uses a stack-allocated hash table for O(1) lookups
+/// when `max > 16`, and tight linear scan for tiny `max`.
 pub fn palette(px: &[u8], pitch: usize, x: usize, w: usize, h: usize, max: usize) -> Option<Vec<u32>> {
-    let mut pal: Vec<u32> = Vec::with_capacity(max.min(32));
+    if max <= 16 {
+        let mut pal: Vec<u32> = Vec::with_capacity(max);
+        let mut last = u32::MAX;
+        for r in 0..h {
+            for p in px[r * pitch + x * 4..][..w * 4].as_chunks::<4>().0 {
+                let c = u32::from_le_bytes([p[0], p[1], p[2], 0]);
+                if c == last {
+                    continue;
+                }
+                last = c;
+                if !pal.contains(&c) {
+                    if pal.len() == max {
+                        return None;
+                    }
+                    pal.push(c);
+                }
+            }
+        }
+        return Some(pal);
+    }
+
+    // Open-addressed stack table (512 slots, sentinel u32::MAX) for up to 256 colours.
+    let mut table = [u32::MAX; 512];
+    let mut pal: Vec<u32> = Vec::with_capacity(max.min(64));
     let mut last = u32::MAX;
     for r in 0..h {
         for p in px[r * pitch + x * 4..][..w * 4].as_chunks::<4>().0 {
@@ -55,15 +106,53 @@ pub fn palette(px: &[u8], pitch: usize, x: usize, w: usize, h: usize, max: usize
                 continue;
             }
             last = c;
-            if !pal.contains(&c) {
-                if pal.len() == max {
-                    return None;
+            let mut slot = color_hash(c);
+            loop {
+                let cur = table[slot];
+                if cur == c {
+                    break;
                 }
-                pal.push(c);
+                if cur == u32::MAX {
+                    if pal.len() == max {
+                        return None;
+                    }
+                    table[slot] = c;
+                    pal.push(c);
+                    break;
+                }
+                slot = (slot + 1) & 511;
             }
         }
     }
     Some(pal)
+}
+
+/// Merge multiple tile palettes into one combined palette (up to `max` colours) without
+/// rescanning any pixels.
+pub fn merge_palettes<'a>(pals: impl IntoIterator<Item = &'a [u32]>, max: usize) -> Option<Vec<u32>> {
+    let mut table = [u32::MAX; 512];
+    let mut out = Vec::with_capacity(max.min(64));
+    for pal in pals {
+        for &c in pal {
+            let mut slot = color_hash(c);
+            loop {
+                let cur = table[slot];
+                if cur == c {
+                    break;
+                }
+                if cur == u32::MAX {
+                    if out.len() == max {
+                        return None;
+                    }
+                    table[slot] = c;
+                    out.push(c);
+                    break;
+                }
+                slot = (slot + 1) & 511;
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Indexed PNG of a `w`x`h` BGRX area at column `x`, using `pal` (at most 256 colours, every
@@ -78,13 +167,37 @@ pub fn png_indexed(px: &[u8], pitch: usize, x: usize, w: usize, h: usize, pal: &
     let per = 8 / depth;
     let row = w.div_ceil(per);
     let mut packed = vec![0u8; row * h];
+
+    // Stack-allocated O(1) colour -> palette-index lookup table.
+    let mut lut = [(u32::MAX, 0u8); 512];
+    for (idx, &c) in pal.iter().enumerate() {
+        let mut slot = color_hash(c);
+        while lut[slot].0 != u32::MAX && lut[slot].0 != c {
+            slot = (slot + 1) & 511;
+        }
+        lut[slot] = (c, idx as u8);
+    }
+    let lookup = |c: u32| -> Option<u8> {
+        let mut slot = color_hash(c);
+        loop {
+            let (k, v) = lut[slot];
+            if k == c {
+                return Some(v);
+            }
+            if k == u32::MAX {
+                return None;
+            }
+            slot = (slot + 1) & 511;
+        }
+    };
+
     let mut last = (u32::MAX, 0u8);
     for r in 0..h {
         let line = &mut packed[r * row..][..row];
         for (i, p) in px[r * pitch + x * 4..][..w * 4].as_chunks::<4>().0.iter().enumerate() {
             let c = u32::from_le_bytes([p[0], p[1], p[2], 0]);
             if c != last.0 {
-                last = (c, pal.iter().position(|&k| k == c).context("colour missing from palette")? as u8);
+                last = (c, lookup(c).context("colour missing from palette")?);
             }
             line[i / per] |= last.1 << (8 - depth * (i % per + 1));
         }
@@ -131,6 +244,9 @@ mod tests {
         assert_eq!(palette(&px, 64 * 4, 0, 64, 64, 16).unwrap().len(), 3);
         let noisy = bgrx(64, 64, |x, y| [(x * 4) as u8, (y * 4) as u8, 0]);
         assert!(palette(&noisy, 64 * 4, 0, 64, 64, 16).is_none());
+        let solid = bgrx(64, 64, |_, _| [12, 34, 56]);
+        assert_eq!(solid_color(&solid, 64 * 4, 0, 64, 64), Some([12, 34, 56]));
+        assert_eq!(solid_color(&px, 64 * 4, 0, 64, 64), None);
     }
 
     #[test]

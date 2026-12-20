@@ -6,6 +6,7 @@
 //! sets itself and never takes from the client. Requests that came that way are only accepted
 //! from the Spark owner's own Tailscale account, on top of the access token.
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
@@ -15,6 +16,24 @@ use tokio::{process::Command, sync::Mutex};
 pub struct Tailnet {
     /// The Spark owner's Tailscale login, and when it was looked up.
     owner: Mutex<Option<(Instant, Option<String>)>>,
+}
+
+type StatusCache = Mutex<Option<(Instant, Option<serde_json::Value>)>>;
+
+/// Shared 15-second cache for `tailscale status --json`, avoiding redundant subprocess
+/// invocations when multiple clients check relay status or peers concurrently.
+async fn cached_status_json() -> Option<serde_json::Value> {
+    static CACHE: OnceLock<StatusCache> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().await;
+    if let Some((at, v)) = &*guard
+        && at.elapsed() < Duration::from_secs(15)
+    {
+        return v.clone();
+    }
+    let v = tailscale_json(&["status", "--json"]).await;
+    *guard = Some((Instant::now(), v.clone()));
+    v
 }
 
 async fn tailscale_json(args: &[&str]) -> Option<serde_json::Value> {
@@ -41,7 +60,7 @@ impl Tailnet {
                 return v.clone();
             }
         }
-        let v = tailscale_json(&["status", "--json"]).await.and_then(|d| {
+        let v = cached_status_json().await.and_then(|d| {
             let uid = d["Self"]["UserID"].as_u64()?;
             d["User"][uid.to_string()]["LoginName"].as_str().map(str::to_owned)
         });
@@ -99,9 +118,9 @@ pub struct Peer {
     pub relay: Option<String>,
 }
 
-/// Look a tailnet address up in `tailscale status`.
+/// Look a tailnet address up in `tailscale status` (cached across clients for 15s).
 pub async fn peer(ip: &str) -> Option<Peer> {
-    let d = tailscale_json(&["status", "--json"]).await?;
+    let d = cached_status_json().await?;
     d["Peer"].as_object()?.values().find_map(|p| {
         let ips = p["TailscaleIPs"].as_array()?;
         if !ips.iter().any(|a| a.as_str() == Some(ip)) {

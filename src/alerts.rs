@@ -98,10 +98,23 @@ fn target(cfg: &Config) -> Option<(Ntfy, &'static str)> {
 }
 
 /// Post one notification (ntfy's JSON publishing). curl handles https for us.
-async fn push(n: &Ntfy, title: &str, message: &str, priority: u8, tags: &[&str], click: Option<&str>, actions: Vec<serde_json::Value>) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+async fn push(
+    n: &Ntfy,
+    title: &str,
+    message: &str,
+    priority: u8,
+    tags: &[&str],
+    click: Option<&str>,
+    attach: Option<&str>,
+    actions: Vec<serde_json::Value>,
+) -> Result<()> {
     let mut body = json!({ "topic": n.topic, "title": title, "message": message, "priority": priority, "tags": tags });
     if let Some(c) = click {
         body["click"] = json!(c);
+    }
+    if let Some(a) = attach {
+        body["attach"] = json!(a);
     }
     if !actions.is_empty() {
         body["actions"] = json!(actions);
@@ -195,15 +208,6 @@ async fn killed_for_memory(pid: u32) -> bool {
     String::from_utf8_lossy(&out.stdout).contains(&needle)
 }
 
-async fn gpu_temp() -> Option<f64> {
-    let out = Command::new("nvidia-smi")
-        .args(["--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"])
-        .kill_on_drop(true)
-        .output();
-    let out = tokio::time::timeout(Duration::from_secs(5), out).await.ok()?.ok()?;
-    String::from_utf8_lossy(&out.stdout).lines().next()?.trim().parse().ok()
-}
-
 /// Makes a ticket: (kind, what) → ticket. "login" tickets open the desktop; "act" ones run a
 /// button's action (see web.rs `act`).
 pub type Mint = std::sync::Arc<dyn Fn(&str, &str) -> String + Send + Sync>;
@@ -224,7 +228,7 @@ pub struct Alerts {
 
 impl Alerts {
     pub fn load() -> Self {
-        let cfg = std::fs::read(config_path()).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default();
+        let cfg = crate::persist::load_json_or_default(&config_path());
         Self { cfg: Mutex::new(cfg), mint: Default::default(), snoozed: Default::default() }
     }
 
@@ -247,15 +251,8 @@ impl Alerts {
     }
 
     fn save(cfg: &Config) {
-        let p = config_path();
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
         if let Ok(text) = serde_json::to_vec_pretty(cfg) {
-            let tmp = p.with_extension("tmp");
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(tmp, p);
-            }
+            let _ = crate::persist::atomic_write(&config_path(), &text, 0o600);
         }
     }
 
@@ -325,6 +322,21 @@ impl Alerts {
     /// Send one alert with buttons. Without a tailnet address (or a server to make tickets)
     /// it goes out plain.
     pub async fn send_with(&self, title: &str, message: &str, priority: u8, tags: &[&str], port: Option<u16>, buttons: Vec<Button>) -> Result<()> {
+        self.send_full(title, message, priority, tags, port, buttons, None).await
+    }
+
+    /// Send one alert with optional buttons and optional ticketed image attachment (`watchsnap` id).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_full(
+        &self,
+        title: &str,
+        message: &str,
+        priority: u8,
+        tags: &[&str],
+        port: Option<u16>,
+        buttons: Vec<Button>,
+        attach_snap: Option<&str>,
+    ) -> Result<()> {
         let to = target(&self.lock().clone());
         let (n, _) = to.context("no ntfy server: turn on notifications in Spark Deck")?;
         let base = match port {
@@ -336,6 +348,10 @@ impl Alerts {
         let click = match (&base, mint) {
             (Some(b), Some(m)) => Some(format!("{b}/#ticket={}", m("login", ""))),
             (Some(b), None) => Some(b.clone()),
+            _ => None,
+        };
+        let attach = match (&base, mint, attach_snap) {
+            (Some(b), Some(m), Some(id)) => Some(format!("{b}/api/watch-snap/{}", m("watchsnap", id))),
             _ => None,
         };
         let mut actions = Vec::new();
@@ -350,11 +366,11 @@ impl Alerts {
                 });
             }
         }
-        push(&n, title, message, priority, tags, click.as_deref(), actions).await
+        push(&n, title, message, priority, tags, click.as_deref(), attach.as_deref(), actions).await
     }
 
     /// Check memory, watched processes and (if needed) GPU temperature, forever.
-    pub async fn run(self: std::sync::Arc<Self>, port: u16, seedreel: std::sync::Arc<crate::seedreel::Engine>) {
+    pub async fn run(self: std::sync::Arc<Self>, port: u16, seedreel: std::sync::Arc<crate::seedreel::Engine>, hub: std::sync::Arc<crate::bus::Hub>) {
         let (mut mem_high, mut mem_alerted) = (0u32, false);
         let (mut gpu_high, mut gpu_alerted, mut gpu_check) = (0u32, false, 0u32);
         let mut oom_since = now_ms() / 1000;
@@ -379,12 +395,16 @@ impl Alerts {
                 if mem_high >= 3 && !mem_alerted && !self.is_snoozed("memory") {
                     mem_alerted = true;
                     let top = biggest_process();
-                    let top_text = top.as_ref().map_or(String::new(), |(n, b, pid)| {
-                        format!(" Biggest: {} ({}).", crate::seedreel::in_job(n, seedreel.job_of(*pid).as_ref()), gb(*b))
-                    });
+                    let top_job = top.as_ref().and_then(|(_, _, pid)| seedreel.job_of(*pid));
+                    let top_label = top.as_ref().map_or_else(|| "unknown".into(), |(n, _, _)| crate::seedreel::in_job(n, top_job.as_ref()));
+                    hub.emit(crate::bus::SystemEvent::MemoryHigh { at_ms: now_ms(), pct, top: top_label.clone() });
+                    let top_text = top.as_ref().map_or(String::new(), |(_, b, _)| format!(" Biggest: {top_label} ({}).", gb(*b)));
                     let msg = format!("{pct:.0}% used ({} of {}).{top_text} Programs may be killed soon.", gb(used), gb(total));
                     let mut buttons = Vec::new();
-                    if let Some((name, _, pid)) = &top
+                    if let Some(job) = &top_job {
+                        // Graceful Seedreel cancel instead of killing one child process that may respawn.
+                        buttons.push(Button::Do("Cancel Seedreel job", format!("seedreel:cancel:{}", job.id)));
+                    } else if let Some((name, _, pid)) = &top
                         && let Some((_, start)) = proc_info(*pid)
                         && !crate::guard::protected(name)
                     {
@@ -414,7 +434,11 @@ impl Alerts {
                     Some(j) => seedreel.outcome(&j.id).await.map(|s| format!(" The job {s}.")).unwrap_or_default(),
                     None => String::new(),
                 };
-                let (title, msg, prio, tag) = if killed_for_memory(w.pid).await {
+                let oom = killed_for_memory(w.pid).await;
+                if oom {
+                    hub.emit(crate::bus::SystemEvent::OomKill { at_ms: now_ms(), pid: w.pid, name: name.clone(), rss_bytes: 0.0 });
+                }
+                let (title, msg, prio, tag) = if oom {
                     (format!("{name} was killed"), format!("Out of memory (PID {}, watched for {ran}).{outcome}", w.pid), 4, "skull")
                 } else {
                     (format!("{name} ended"), format!("PID {} has exited (watched for {ran}).{outcome}", w.pid), 3, "checkered_flag")
@@ -422,20 +446,23 @@ impl Alerts {
                 self.report(self.send(&title, &msg, prio, &[tag], click).await);
             }
 
-            // Anything else the kernel killed for memory (the one Spark Deck cannot see coming).
+            // Anything else the kernel killed for memory: only fork `journalctl` when /proc/vmstat
+            // says the kernel's oom_kill counter actually increased!
             if cfg.oom {
                 let to = now_ms() / 1000;
                 if to > oom_since {
-                    for (pid, name, rss) in oom_kills(oom_since, to).await {
-                        if told.contains(&pid) || cfg.watch.iter().any(|w| w.pid == pid) {
-                            continue;
+                    if hub.oom_may_have_happened() {
+                        for (pid, name, rss) in oom_kills(oom_since, to).await {
+                            if told.contains(&pid) || cfg.watch.iter().any(|w| w.pid == pid) {
+                                continue;
+                            }
+                            let job = seedreel.job_of(pid);
+                            let who = job.as_ref().map_or(name.clone(), |j| j.alert_name());
+                            let what = crate::seedreel::in_job(&name, job.as_ref());
+                            hub.emit(crate::bus::SystemEvent::OomKill { at_ms: now_ms(), pid, name: what.clone(), rss_bytes: rss });
+                            let msg = format!("The Spark ran out of memory and stopped {what} (PID {pid}, using {}).", gb(rss));
+                            self.report(self.send(&format!("{who} was killed: out of memory"), &msg, 4, &["skull"], click).await);
                         }
-                        // Seedreel's processes: "chrome in Seedreel render puddle-club, job e1abc", not only "chrome".
-                        let job = seedreel.job_of(pid);
-                        let who = job.as_ref().map_or(name.clone(), |j| j.alert_name());
-                        let what = crate::seedreel::in_job(&name, job.as_ref());
-                        let msg = format!("The Spark ran out of memory and stopped {what} (PID {pid}, using {}).", gb(rss));
-                        self.report(self.send(&format!("{who} was killed: out of memory"), &msg, 4, &["skull"], click).await);
                     }
                     oom_since = to;
                 }
@@ -445,11 +472,12 @@ impl Alerts {
             let deck_gpu = spark_deck().is_some_and(|d| d.1);
             gpu_check += 1;
             if cfg.gpu_hot && !deck_gpu && gpu_check % 3 == 0
-                && let Some(t) = gpu_temp().await
+                && let Some(t) = hub.gpu().await.and_then(|g| g.temp)
             {
                 gpu_high = if t >= GPU_ALERT { gpu_high + 1 } else { 0 };
                 if gpu_high >= 2 && !gpu_alerted && !self.is_snoozed("gpu") {
                     gpu_alerted = true;
+                    hub.emit(crate::bus::SystemEvent::GpuHot { at_ms: now_ms(), temp_c: t });
                     let buttons = vec![Button::Open, Button::Do("Ignore 1 h", "snooze:gpu".into())];
                     self.report(self.send_with(&format!("GPU is hot: {t:.0}°C"), "It has stayed above 85°C for 30 seconds.", 4, &["fire"], click, buttons).await);
                 } else if t < GPU_REARM {

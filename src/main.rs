@@ -8,6 +8,7 @@
 mod alerts;
 mod audio;
 mod auth;
+mod bus;
 mod capture;
 mod clipboard;
 mod codec;
@@ -17,6 +18,7 @@ mod grab;
 mod guard;
 mod input;
 mod monitor;
+mod persist;
 mod phone;
 mod stats;
 mod sys;
@@ -258,8 +260,12 @@ pub struct App {
     guard: Arc<guard::Guard>,
     watcher: Arc<screenwatch::Watcher>,
     phone_screen: Arc<phone::PhoneScreen>,
-    /// Bumped by every join and leave: a pending "lock when I leave" checks it.
-    lock_gen: AtomicU64,
+    /// Shared EventBus + HostProbe hub (stats, alerts, replay, lock, GPU).
+    hub: Arc<bus::Hub>,
+    /// Shared audio broadcaster (one ffmpeg per codec across all viewers).
+    audio: audio::AudioHub,
+    /// Bumped by every join and leave: unified presence counter for display restore, monitor wake, and auto-lock.
+    presence_gen: AtomicU64,
     input: input::Input,
     capture: capture::Capture,
     clipboard: Option<clipboard::Clipboard>,
@@ -378,7 +384,7 @@ impl App {
             self.input.release_all();
         }
         eprintln!("{name} joined{}", if busy { " (watching: another device is busy)" } else { "" });
-        self.lock_gen.fetch_add(1, Ordering::Relaxed);
+        self.presence_gen.fetch_add(1, Ordering::Relaxed);
         if !self.child {
             self.guard.viewing(true);
         }
@@ -465,6 +471,7 @@ impl App {
                 continue;
             }
             eprintln!("desktop doctor: GNOME's crash screen is up");
+            self.hub.emit(bus::SystemEvent::DesktopCrashed { at_ms: alerts::now_ms(), crashed: true });
             let auto = self.guard.settings().doctor && doctor::helper_installed();
             let mins = doctor::AUTO_FIX_AFTER.as_secs() / 60;
             let msg = if auto {
@@ -489,18 +496,44 @@ impl App {
         }
     }
 
-    fn schedule_lock(self: &Arc<Self>) {
-        let s = self.guard.settings();
-        if self.child || !s.lock_on_leave {
+    /// Unified departure sequence when the last viewer leaves:
+    /// 1) After 10s grace (so reloads don't flicker): restore display/phone mode and wake monitor if needed.
+    /// 2) After `lock_after_min` (if enabled): lock the Spark.
+    ///
+    /// Single `presence_gen` counter guarantees zero racing timers.
+    fn schedule_departure(self: &Arc<Self>) {
+        if self.child {
             return;
         }
-        let generation = self.lock_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let s = self.guard.settings();
+        let generation = self.presence_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let a = self.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(s.lock_after_min.max(1) as u64 * 60)).await;
-            if a.lock_gen.load(Ordering::Relaxed) == generation && a.clients().map.is_empty() {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            if a.presence_gen.load(Ordering::Relaxed) != generation || !a.clients().map.is_empty() {
+                return;
+            }
+            // Restore resolution & phone mode cleanly in one serialized call.
+            let a2 = a.clone();
+            let _ = tokio::task::spawn_blocking(move || a2.display.restore()).await;
+            if a.guard.settings().auto_standby_monitor {
+                let a3 = a.clone();
+                let _ = tokio::task::spawn_blocking(move || a3.monitor.set_power(true)).await;
+            }
+            if !s.lock_on_leave {
+                return;
+            }
+            let total_secs = s.lock_after_min.max(1) as u64 * 60;
+            let rem = total_secs.saturating_sub(10);
+            if rem > 0 {
+                tokio::time::sleep(Duration::from_secs(rem)).await;
+            }
+            if a.presence_gen.load(Ordering::Relaxed) == generation && a.clients().map.is_empty() {
                 match tokio::task::spawn_blocking(guard::lock).await {
-                    Ok(Ok(())) => eprintln!("nobody is viewing: the Spark is locked"),
+                    Ok(Ok(())) => {
+                        a.hub.set_locked(true);
+                        eprintln!("nobody is viewing: the Spark is locked");
+                    }
                     Ok(Err(e)) => eprintln!("could not lock: {e:#}"),
                     Err(_) => {}
                 }
@@ -638,7 +671,8 @@ fn main() -> Result<()> {
         let history = stats::History::default();
         let guard = Arc::new(guard::Guard::load());
         let engine = Arc::new(seedreel::Engine::new(guard.clone()));
-        tokio::spawn(stats::run(stats_tx.clone(), history.clone(), engine.clone()));
+        let hub = Arc::new(bus::Hub::default());
+        tokio::spawn(stats::run(stats_tx.clone(), history.clone(), engine.clone(), hub.clone()));
         let (shutdown, _) = watch::channel(false);
         let app = Arc::new(App {
             auth: auth::Auth::new(token_path()?, token.clone(), fixed_token),
@@ -647,7 +681,9 @@ fn main() -> Result<()> {
             guard: guard.clone(),
             watcher: Arc::new(screenwatch::Watcher::load()),
             phone_screen: Arc::new(phone::PhoneScreen::new()),
-            lock_gen: AtomicU64::new(0),
+            hub: hub.clone(),
+            audio: audio::AudioHub::default(),
+            presence_gen: AtomicU64::new(0),
             input,
             capture,
             clipboard,
@@ -681,19 +717,43 @@ fn main() -> Result<()> {
                 _ if st.memory_guard => eprintln!("memory guard: apps and terminals together may use up to {} GB", guard::cap_gb(&st)),
                 _ => {}
             }
-            // Alert buttons and taps carry tickets, never the token.
+            // Alert buttons, attachments, and taps carry tickets, never the token.
             let a = app.clone();
             app.alerts.set_mint(Arc::new(move |kind: &str, what: &str| {
                 let hours = |h: u64| Duration::from_secs(h * 3600);
                 match kind {
                     "login" => a.auth.ticket(auth::Ticket::Login, hours(12)),
+                    "watchsnap" => a.auth.ticket(auth::Ticket::WatchSnap(what.to_string()), Duration::from_secs(30 * 60)),
                     _ => a.auth.ticket(auth::Ticket::Action(what.to_string()), hours(12)),
                 }
             }));
-            tokio::spawn(app.alerts.clone().run(args.listen.port(), engine.clone()));
+            tokio::spawn(app.alerts.clone().run(args.listen.port(), engine.clone(), hub.clone()));
             tokio::spawn(app.clone().watch_desktop());
-            app.watcher.clone().start(app.alerts.clone(), guard.clone(), args.listen.port(), tokio::runtime::Handle::current());
-            // Lock state for the page's Unlock button; the idle phone screen is stopped.
+            app.watcher.clone().start(
+                app.capture.clone(),
+                hub.clone(),
+                app.alerts.clone(),
+                guard.clone(),
+                args.listen.port(),
+                tokio::runtime::Handle::current(),
+            );
+            // Forward key EventBus notifications to connected viewers as live toasts/events.
+            let a = app.clone();
+            tokio::spawn(async move {
+                let mut rx = a.hub.subscribe();
+                while let Ok(ev) = rx.recv().await {
+                    match ev {
+                        bus::SystemEvent::OomKill { name, .. } => {
+                            a.broadcast(json!({ "t": "notice", "level": "error", "msg": format!("Out of memory: {name} was killed (pinned in Replay).") }));
+                        }
+                        bus::SystemEvent::WatchFired { label, mode, .. } => {
+                            a.broadcast(json!({ "t": "notice", "level": "good", "msg": format!("Watch triggered: {label} ({mode}).") }));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            // Lock state for the page's Unlock button (via Hub's cached check); idle phone screen is stopped.
             let a = app.clone();
             tokio::spawn(async move {
                 let mut was = None;
@@ -704,7 +764,8 @@ fn main() -> Result<()> {
                         was = None;
                         continue;
                     }
-                    let now = tokio::task::spawn_blocking(guard::locked).await.unwrap_or(false);
+                    let h = a.hub.clone();
+                    let now = tokio::task::spawn_blocking(move || h.is_locked()).await.unwrap_or(false);
                     if was != Some(now) {
                         was = Some(now);
                         a.broadcast(json!({ "t": "lock", "locked": now }));
@@ -730,8 +791,12 @@ fn main() -> Result<()> {
             )
             .route("/ws", get(ws_handler))
             .route("/api/shell", get(web::shell_ws))
+            .route("/api/windows", get(web::window_list))
             .route("/api/windows/at", get(web::window_at))
             .route("/api/windows/{id}", get(web::window_get))
+            .route("/api/events", get(web::events_list))
+            .route("/api/procs/stop", post(web::proc_stop))
+            .route("/api/watch-snap/{ticket}", get(web::watch_snap))
             // The rescue shell's terminal (xterm.js, MIT): loaded only when a shell is opened.
             .route("/vendor/xterm.mjs", static_file("text/javascript", include_bytes!("../web/vendor/xterm.mjs")))
             .route("/vendor/addon-fit.mjs", static_file("text/javascript", include_bytes!("../web/vendor/addon-fit.mjs")))
@@ -751,12 +816,18 @@ fn main() -> Result<()> {
             .route("/api/viewers/{id}", axum::routing::delete(web::viewer_kick))
             .route("/api/ticket", post(web::ticket))
             .route("/api/act/{ticket}", post(web::act))
-            .route("/api/settings", get(web::settings_get).put(web::settings_put))
+            .route("/api/settings", get(web::settings_get).put(web::settings_put).patch(web::settings_put))
             .route("/api/lock", post(web::lock_post))
             .route("/api/doctor/restart", post(web::doctor_restart))
             .route("/api/monitor", get(web::monitor_get).post(web::monitor_switch))
+            .route("/api/monitor/brightness", post(web::monitor_brightness))
+            .route("/api/monitor/power", post(web::monitor_power))
             .route("/api/open", post(web::open_url))
             .route("/api/clipboard", get(web::clip_history).delete(web::clip_history_clear))
+            .route("/api/clipboard/pin", post(web::clip_pin))
+            .route("/api/clipboard/pause", post(web::clip_pause))
+            .route("/api/clipboard/image", get(web::clip_image_get).post(web::clip_image_set).layer(DefaultBodyLimit::max(clipboard::MAX_CLIP_IMG)))
+            .route("/api/phone-status", get(web::phone_status))
             .route("/share", post(web::share_fallback))
             .route("/api/monitor/labels", axum::routing::put(web::monitor_labels))
             .route("/api/watch", get(web::watch_list).post(web::watch_add))
@@ -821,6 +892,10 @@ fn main() -> Result<()> {
         if !args.child {
             let a = app.clone();
             let _ = tokio::task::spawn_blocking(move || a.display.restore()).await;
+            if app.guard.settings().auto_standby_monitor {
+                let a2 = app.clone();
+                let _ = tokio::task::spawn_blocking(move || a2.monitor.set_power(true)).await;
+            }
         }
         Ok(())
     })
@@ -852,7 +927,7 @@ async fn ws_handler(
         (None, auth::Who::Device { id, name }) => (name.clone(), Some(id.clone())),
         (None, auth::Who::Master) => (if app.child { "phone".into() } else { "this computer or an SSH tunnel".into() }, None),
     };
-    // A device that has never opened the desktop: tell the phone (it might not be you).
+    // A device that has never opened the desktop: tell the phone with an immediate Disconnect & forget button.
     if let Some(p) = &peer
         && !app.child
         && app.auth.first_visit(&p.name)
@@ -860,7 +935,20 @@ async fn ws_handler(
         let (a, n) = (app.alerts.clone(), p.name.clone());
         let port = app.port;
         tokio::spawn(async move {
-            let _ = a.send("New device on the desktop", &format!("{n} opened the Spark's desktop for the first time."), 4, &["warning"], Some(port)).await;
+            let buttons = vec![
+                alerts::Button::Do("Disconnect & forget", format!("kick:{n}")),
+                alerts::Button::Open,
+            ];
+            let _ = a
+                .send_with(
+                    "New device on the desktop",
+                    &format!("{n} opened the Spark's desktop for the first time."),
+                    4,
+                    &["warning"],
+                    Some(port),
+                    buttons,
+                )
+                .await;
         });
     }
     // Input events are tiny; the biggest message is a pasted clipboard.
@@ -1036,8 +1124,15 @@ async fn session(sock: WebSocket, app: Arc<App>, info: Info) {
         key_id: info.key_id.clone(),
     };
     let handoff_from = app.join(id, client);
+    if !app.child && app.guard.settings().auto_standby_monitor && app.clients().map.len() == 1 {
+        let a = app.clone();
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || a.monitor.set_power(false)).await;
+        });
+    }
     if !app.child {
-        let locked = tokio::task::spawn_blocking(guard::locked).await.unwrap_or(false);
+        let h = app.hub.clone();
+        let locked = tokio::task::spawn_blocking(move || h.is_locked()).await.unwrap_or(false);
         let _ = misc_tx.try_send(text(json!({ "t": "lock", "locked": locked })));
     }
     // How the device reaches the Spark can change (a relay first, direct later): keep it posted.
@@ -1205,16 +1300,10 @@ async fn session(sock: WebSocket, app: Arc<App>, info: Info) {
             }
             ClientMsg::Audio { on, opus } => {
                 if let Some(h) = audio.take() {
-                    h.abort(); // drops ffmpeg, which kills it
+                    h.abort(); // drops subscriber; AudioHub stops ffmpeg when last listener leaves
                 }
                 if on {
-                    let (atx, mtx) = (audio_tx.clone(), misc_tx.clone());
-                    audio = Some(tokio::spawn(async move {
-                        if let Err(e) = audio::stream(atx, opus).await {
-                            eprintln!("audio: {e:#}");
-                            let _ = mtx.try_send(text(json!({ "t": "audio", "error": format!("{e:#}") })));
-                        }
-                    }));
+                    audio = Some(app.audio.subscribe(opus, audio_tx.clone(), misc_tx.clone()));
                 }
             }
             // Everything below changes the desktop: controller only.
@@ -1229,6 +1318,7 @@ async fn session(sock: WebSocket, app: Arc<App>, info: Info) {
                     let _ = misc_tx.try_send(text(json!({ "t": "notice", "level": "error", "msg": format!("{e:#}") })));
                 }
                 let locked = tokio::task::spawn_blocking(guard::locked).await.unwrap_or(false);
+                app.hub.set_locked(locked);
                 app.broadcast(json!({ "t": "lock", "locked": locked }));
                 cap(capture::Cmd::Refresh(id));
             }
@@ -1343,9 +1433,10 @@ async fn session(sock: WebSocket, app: Arc<App>, info: Info) {
         t.abort();
     }
     let last = app.leave(id);
-    app.phone_owner_left(id);
-    if last {
-        app.schedule_lock();
+    if !last {
+        app.phone_owner_left(id);
+    } else {
+        app.schedule_departure();
     }
     drop(misc_tx);
     let _ = closing_tx.send(());
@@ -1354,17 +1445,4 @@ async fn session(sock: WebSocket, app: Arc<App>, info: Info) {
         abort.abort();
     }
     eprintln!("client {id} disconnected");
-
-    // Put the resolution back once nobody has been watching for a while
-    // (not at once: a page reload reconnects within a second).
-    if last && !app.child {
-        let a = app.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            if a.clients().map.is_empty() {
-                let a2 = a.clone();
-                let _ = tokio::task::spawn_blocking(move || a2.display.restore()).await;
-            }
-        });
-    }
 }

@@ -30,11 +30,12 @@
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
     },
     time::{Duration, Instant},
@@ -91,7 +92,13 @@ const MAX_CACHE_SLOTS: usize = 4096;
 const FAST_LANE: Duration = Duration::from_millis(300);
 
 const MSG_FRAME: u8 = 1;
-const MSG_CURSOR: u8 = 2;
+/// 1-byte message telling the browser to drop its tile atlas so server and client stay in sync.
+const MSG_CACHE_CLEAR: u8 = 7;
+/// Cached cursor hit: [8][u32 serial].
+const MSG_CURSOR_HIT: u8 = 8;
+/// Cached cursor definition: [9][u32 serial][u16 xhot][u16 yhot][PNG...].
+const MSG_CURSOR_DEF: u8 = 9;
+const MAX_CURSOR_CACHE: usize = 32;
 
 /// Quality value meaning "adapt to the network".
 pub const AUTO_QUALITY: u8 = 0;
@@ -131,6 +138,12 @@ pub enum Cmd {
     View(u64, Option<(usize, usize, usize, usize)>),
     /// The client in control just pressed a key: send what changes next at once.
     Typed(u64),
+    /// Shared SHM pixel hub: serve a screenshot / thumbnail / watch / replay grab from the
+    /// live MIT-SHM framebuffer without opening a second X11 connection.
+    Grab {
+        region: Option<(i32, i32, u32, u32)>,
+        reply: mpsc::SyncSender<Result<crate::grab::Rgb>>,
+    },
 }
 
 /// Handle to the capture thread.
@@ -138,21 +151,49 @@ pub enum Cmd {
 pub struct Capture {
     tx: mpsc::Sender<Cmd>,
     waker: Arc<sys::Waker>,
+    damage_gen: Arc<AtomicU64>,
+    /// True only while XDamage is actively attached (false when capture is idle or restarting).
+    damage_active: Arc<AtomicBool>,
 }
 
 impl Capture {
     pub fn start(cfg: Config) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let waker = Arc::new(sys::Waker::new()?);
-        let w = waker.clone();
-        std::thread::Builder::new().name("capture".into()).spawn(move || service(cfg, rx, w))?;
-        Ok(Self { tx, waker })
+        let damage_gen = Arc::new(AtomicU64::new(0));
+        let damage_active = Arc::new(AtomicBool::new(false));
+        let (w, dg, da) = (waker.clone(), damage_gen.clone(), damage_active.clone());
+        std::thread::Builder::new().name("capture".into()).spawn(move || service(cfg, rx, w, dg, da))?;
+        Ok(Self { tx, waker, damage_gen, damage_active })
     }
 
     pub fn send(&self, cmd: Cmd) {
         if self.tx.send(cmd).is_ok() {
             self.waker.wake();
         }
+    }
+
+    /// Monotonic counter bumped whenever XDamage reports screen changes or a full grab runs.
+    pub fn damage_gen(&self) -> u64 {
+        self.damage_gen.load(Ordering::Relaxed)
+    }
+
+    /// True only while capture holds an active XDamage subscription; false while idle.
+    pub fn damage_active(&self) -> bool {
+        self.damage_active.load(Ordering::Acquire)
+    }
+
+    /// Grab the full screen or a sub-region via the capture thread's MIT-SHM path, falling
+    /// back to a one-off X11 grab only if capture is restarting or timed out.
+    pub fn grab(&self, region: Option<(i32, i32, u32, u32)>) -> Result<crate::grab::Rgb> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self.tx.send(Cmd::Grab { region, reply: reply_tx }).is_ok() {
+            self.waker.wake();
+            if let Ok(res) = reply_rx.recv_timeout(Duration::from_secs(3)) {
+                return res;
+            }
+        }
+        crate::grab::Grabber::new()?.grab(region)
     }
 }
 
@@ -162,11 +203,13 @@ fn text(v: serde_json::Value) -> Message {
 
 /// Runs capture, restarting it after errors and panics. Returns once every
 /// `Capture` handle is gone.
-fn service(cfg: Config, rx: Receiver<Cmd>, waker: Arc<sys::Waker>) {
+fn service(cfg: Config, rx: Receiver<Cmd>, waker: Arc<sys::Waker>, damage_gen: Arc<AtomicU64>, damage_active: Arc<AtomicBool>) {
     let mut clients: Vec<Client> = Vec::new();
     let mut last_error = String::new();
     loop {
-        let result = catch_unwind(AssertUnwindSafe(|| run(&cfg, &rx, &waker, &mut clients)));
+        damage_active.store(false, Ordering::Release);
+        let result = catch_unwind(AssertUnwindSafe(|| run(&cfg, &rx, &waker, &damage_gen, &damage_active, &mut clients)));
+        damage_active.store(false, Ordering::Release);
         let msg = match result {
             Ok(Ok(())) => return,
             Ok(Err(e)) => format!("{e:#}"),
@@ -185,6 +228,9 @@ fn service(cfg: Config, rx: Receiver<Cmd>, waker: Arc<sys::Waker>) {
         loop {
             let left = until.saturating_duration_since(Instant::now());
             match rx.recv_timeout(left) {
+                Ok(Cmd::Grab { reply, .. }) => {
+                    let _ = reply.send(Err(anyhow::anyhow!("capture restarting")));
+                }
                 Ok(cmd) => {
                     handle_cmd(cmd, &mut clients, &cfg);
                 }
@@ -213,6 +259,7 @@ fn handle_cmd(cmd: Cmd, clients: &mut Vec<Client>, cfg: &Config) -> bool {
                 let c = &mut clients[i];
                 c.force = true;
                 c.video = None; // a fresh encoder starts with a keyframe
+                c.clear_cache();
             }
         }
         Cmd::Quality(id, q) => {
@@ -285,52 +332,121 @@ fn handle_cmd(cmd: Cmd, clients: &mut Vec<Client>, cfg: &Config) -> bool {
                 clients[i].fast_lane = Some(Instant::now() + FAST_LANE);
             }
         }
+        Cmd::Grab { reply, .. } => {
+            let _ = reply.send(Err(anyhow::anyhow!("capture unavailable")));
+        }
     }
     false
 }
 
-/// What a client's tile cache holds, by tile content. The server decides which slot gets what;
-/// the browser just stores and draws ("save tile at x,y in slot N", "draw slot N at x,y").
+const LRU_NONE: u16 = u16::MAX;
+
+/// O(1) LRU tile cache tracking what a client's browser atlas holds, by 128-bit tile fingerprint.
+/// Uses an array-backed doubly-linked list so touch, insert, and eviction are all O(1).
 struct TileCache {
     slots: Vec<Option<u128>>,
-    used: Vec<u64>,
+    prev: Vec<u16>,
+    next: Vec<u16>,
+    /// Most recently used slot.
+    head: u16,
+    /// Least recently used slot (eviction victim).
+    tail: u16,
+    /// Stack of unused slots.
+    free: Vec<u16>,
     map: HashMap<u128, u16>,
-    clock: u64,
 }
 
 impl TileCache {
     fn new(n: usize) -> Self {
-        Self { slots: vec![None; n], used: vec![0; n], map: HashMap::new(), clock: 0 }
+        let n = n.min((LRU_NONE - 1) as usize);
+        Self {
+            slots: vec![None; n],
+            prev: vec![LRU_NONE; n],
+            next: vec![LRU_NONE; n],
+            head: LRU_NONE,
+            tail: LRU_NONE,
+            free: (0..n as u16).rev().collect(),
+            map: HashMap::with_capacity(n),
+        }
     }
+
     fn clear(&mut self) {
+        let n = self.slots.len();
         self.slots.fill(None);
-        self.used.fill(0);
+        self.prev.fill(LRU_NONE);
+        self.next.fill(LRU_NONE);
+        self.head = LRU_NONE;
+        self.tail = LRU_NONE;
+        self.free.clear();
+        self.free.extend((0..n as u16).rev());
         self.map.clear();
     }
+
     fn get(&self, h: u128) -> Option<u16> {
         self.map.get(&h).copied()
     }
-    fn touch(&mut self, slot: u16) {
-        self.clock += 1;
-        self.used[slot as usize] = self.clock;
+
+    fn unlink(&mut self, s: u16) {
+        let i = s as usize;
+        let (p, n) = (self.prev[i], self.next[i]);
+        if p != LRU_NONE {
+            self.next[p as usize] = n;
+        } else if self.head == s {
+            self.head = n;
+        }
+        if n != LRU_NONE {
+            self.prev[n as usize] = p;
+        } else if self.tail == s {
+            self.tail = p;
+        }
+        self.prev[i] = LRU_NONE;
+        self.next[i] = LRU_NONE;
     }
+
+    fn push_front(&mut self, s: u16) {
+        let i = s as usize;
+        self.prev[i] = LRU_NONE;
+        self.next[i] = self.head;
+        if self.head != LRU_NONE {
+            self.prev[self.head as usize] = s;
+        } else {
+            self.tail = s;
+        }
+        self.head = s;
+    }
+
+    fn touch(&mut self, slot: u16) {
+        if self.head == slot {
+            return;
+        }
+        self.unlink(slot);
+        self.push_front(slot);
+    }
+
     /// Remember `h`; returns the slot the client must store it in, or None if it has it already.
     fn insert(&mut self, h: u128) -> Option<u16> {
         if let Some(&slot) = self.map.get(&h) {
             self.touch(slot);
             return None;
         }
-        let slot = match self.slots.iter().position(Option::is_none) {
-            Some(i) => i,
-            None => (0..self.slots.len()).min_by_key(|&i| self.used[i]).expect("cache has slots"),
-        };
-        if let Some(old) = self.slots[slot].take() {
-            self.map.remove(&old);
+        if self.slots.is_empty() {
+            return None;
         }
-        self.slots[slot] = Some(h);
-        self.map.insert(h, slot as u16);
-        self.touch(slot as u16);
-        Some(slot as u16)
+        let slot = match self.free.pop() {
+            Some(s) => s,
+            None => {
+                let victim = self.tail;
+                self.unlink(victim);
+                if let Some(old) = self.slots[victim as usize].take() {
+                    self.map.remove(&old);
+                }
+                victim
+            }
+        };
+        self.slots[slot as usize] = Some(h);
+        self.map.insert(h, slot);
+        self.push_front(slot);
+        Some(slot)
     }
 }
 
@@ -410,6 +526,8 @@ struct Client {
     force: bool,
     need_init: bool,
     need_cursor: bool,
+    /// Sticky flag: retry sending MSG_CACHE_CLEAR before any frame until the channel accepts it.
+    need_cache_clear: bool,
     dead: bool,
     paused: bool,
     saver: bool,
@@ -424,6 +542,8 @@ struct Client {
     deferred: Vec<bool>,
     /// Until when updates take the fast lane (just after a key press).
     fast_lane: Option<Instant>,
+    /// Cursor serials already sent to this client, so repeat hovers use 5-byte hits.
+    seen_cursors: HashSet<u32>,
 }
 
 impl Client {
@@ -449,6 +569,7 @@ impl Client {
             force: true,
             need_init: true,
             need_cursor: true,
+            need_cache_clear: false,
             dead: false,
             paused: false,
             saver: false,
@@ -458,6 +579,7 @@ impl Client {
             visible: Vec::new(),
             deferred: Vec::new(),
             fast_lane: None,
+            seen_cursors: HashSet::new(),
         };
         c.send_quality();
         c
@@ -479,6 +601,34 @@ impl Client {
         self.force = true;
         self.need_init = true;
         self.need_cursor = true;
+        self.seen_cursors.clear();
+        self.clear_cache();
+    }
+
+    fn clear_cache(&mut self) {
+        if let Some(c) = &mut self.cache {
+            c.clear();
+            self.need_cache_clear = true;
+            self.flush_cache_clear();
+        }
+    }
+
+    /// Attempt to deliver a pending MSG_CACHE_CLEAR; stays sticky if the channel is full.
+    fn flush_cache_clear(&mut self) -> bool {
+        if !self.need_cache_clear {
+            return true;
+        }
+        match self.out.try_send(Message::Binary(vec![MSG_CACHE_CLEAR].into())) {
+            Ok(()) => {
+                self.need_cache_clear = false;
+                true
+            }
+            Err(TrySendError::Full(_)) => false,
+            Err(TrySendError::Closed(_)) => {
+                self.dead = true;
+                false
+            }
+        }
     }
 
     fn ensure_geom(&mut self, g: Geom) {
@@ -529,11 +679,9 @@ impl Client {
         match self.out.try_send(msg) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => {
-                // Way behind: what it has is unknown now, so start over.
+                // Way behind: what it has is unknown now, so start over and clear both sides' caches.
                 self.force = true;
-                if let Some(c) = &mut self.cache {
-                    c.clear(); // saves in the dropped message never happened
-                }
+                self.clear_cache();
                 false
             }
             Err(TrySendError::Closed(_)) => {
@@ -605,7 +753,10 @@ struct Shm<'c> {
 
 impl<'c> Shm<'c> {
     fn new(conn: &'c RustConnection, len: usize) -> Result<Self> {
-        // SAFETY: plain libc calls; every result is checked.
+        if len == 0 || len > u32::MAX as usize {
+            bail!("invalid shared memory size {len}");
+        }
+        // SAFETY: plain libc calls; every result is checked and len > 0.
         unsafe {
             let fd = libc::memfd_create(c"spark-monitor".as_ptr(), libc::MFD_CLOEXEC);
             if fd < 0 {
@@ -635,10 +786,15 @@ impl<'c> Shm<'c> {
         }
     }
 
-    fn data(&self) -> &[u8] {
-        // SAFETY: the mapping lives as long as self; the X server only writes
-        // into it while we wait for a GetImage reply.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    /// Borrow a sub-slice of the shared mapping ONLY after the corresponding X11
+    /// `shm_get_image` reply has completed, so no concurrent Xorg write aliases this slice.
+    fn slice(&self, off: usize, len: usize) -> Result<&[u8]> {
+        let end = off.checked_add(len).context("shm offset overflow")?;
+        if end > self.len {
+            bail!("shm read out of bounds ({off}..{end} > {})", self.len);
+        }
+        // SAFETY: range is verified within the mmap'd region, and caller has received the X11 reply.
+        Ok(unsafe { std::slice::from_raw_parts(self.ptr.add(off), len) })
     }
 }
 
@@ -761,6 +917,11 @@ impl<'c> Grabber<'c> {
         let mut cookies = Vec::with_capacity(boxes.len());
         let mut off = 0usize;
         for b in boxes {
+            let bytes = b.w.checked_mul(b.h).and_then(|p| p.checked_mul(4)).context("box size overflow")?;
+            let next_off = off.checked_add(bytes).context("shm offset overflow")?;
+            if next_off > shm.len || off > u32::MAX as usize {
+                bail!("shm grab exceeds segment ({next_off} > {})", shm.len);
+            }
             let ck = self.conn.shm_get_image(
                 self.root,
                 b.x as i16,
@@ -772,23 +933,71 @@ impl<'c> Grabber<'c> {
                 shm.seg,
                 off as u32,
             )?;
-            cookies.push((*b, off, ck));
-            off += b.w * b.h * 4;
+            cookies.push((*b, off, bytes, ck));
+            off = next_off;
         }
-        let data = shm.data();
         let stride = g.stride();
-        for (b, off, ck) in cookies {
+        for (b, off, bytes, ck) in cookies {
             let reply = ck.reply()?;
             if reply.depth != 24 && reply.depth != 32 {
                 bail!("unsupported screen depth {}", reply.depth);
             }
+            let data = shm.slice(off, bytes)?;
             let row = b.w * 4;
             for r in 0..b.h {
                 let dst = (b.y + r) * stride + b.x * 4;
-                self.frame[dst..dst + row].copy_from_slice(&data[off + r * row..][..row]);
+                self.frame[dst..dst + row].copy_from_slice(&data[r * row..][..row]);
             }
         }
         Ok(())
+    }
+
+    /// Extract `region` (or full screen) from `self.frame` as RGB, reusing the live SHM buffer.
+    fn slice_rgb(&self, region: Option<(i32, i32, u32, u32)>) -> Result<crate::grab::Rgb> {
+        let g = self.geom.context("no geometry")?;
+        let (x, y, w, h) = region.unwrap_or((0, 0, g.w as u32, g.h as u32));
+        let x0 = (x.clamp(0, (g.w as i32).saturating_sub(1))) as usize;
+        let y0 = (y.clamp(0, (g.h as i32).saturating_sub(1))) as usize;
+        let rw = ((w as i32).min(g.w as i32 - x0 as i32).max(1)) as usize;
+        let rh = ((h as i32).min(g.h as i32 - y0 as i32).max(1)) as usize;
+        let stride = g.stride();
+        let mut px = Vec::with_capacity(rw * rh * 3);
+        for r in 0..rh {
+            let off = (y0 + r) * stride + x0 * 4;
+            for p in self.frame[off..off + rw * 4].as_chunks::<4>().0 {
+                px.extend_from_slice(&[p[2], p[1], p[0]]);
+            }
+        }
+        Ok(crate::grab::Rgb { w: rw, h: rh, px })
+    }
+
+    /// Serve a one-off SHM grab while idle (attaches SHM briefly for the region, then detaches).
+    fn grab_idle_rgb(&mut self, region: Option<(i32, i32, u32, u32)>) -> Result<crate::grab::Rgb> {
+        let g = self.conn.get_geometry(self.root)?.reply()?;
+        let (sw, sh) = (g.width as usize, g.height as usize);
+        if sw == 0 || sh == 0 {
+            bail!("empty screen geometry");
+        }
+        let (x, y, w, h) = region.unwrap_or((0, 0, sw as u32, sh as u32));
+        let x0 = (x.clamp(0, sw as i32 - 1)) as usize;
+        let y0 = (y.clamp(0, sh as i32 - 1)) as usize;
+        let rw = ((w as i32).min(sw as i32 - x0 as i32).max(1)) as usize;
+        let rh = ((h as i32).min(sh as i32 - y0 as i32).max(1)) as usize;
+        let bytes = rw.checked_mul(rh).and_then(|n| n.checked_mul(4)).context("grab size overflow")?;
+        let shm = Shm::new(self.conn, bytes)?;
+        let reply = self
+            .conn
+            .shm_get_image(self.root, x0 as i16, y0 as i16, rw as u16, rh as u16, !0, ImageFormat::Z_PIXMAP.into(), shm.seg, 0)?
+            .reply()?;
+        if reply.depth != 24 && reply.depth != 32 {
+            bail!("unsupported screen depth {}", reply.depth);
+        }
+        let data = shm.slice(0, bytes)?;
+        let mut px = Vec::with_capacity(rw * rh * 3);
+        for p in data.as_chunks::<4>().0 {
+            px.extend_from_slice(&[p[2], p[1], p[0]]);
+        }
+        Ok(crate::grab::Rgb { w: rw, h: rh, px })
     }
 }
 
@@ -851,7 +1060,16 @@ impl Events {
     }
 }
 
-fn run(cfg: &Config, rx: &Receiver<Cmd>, waker: &sys::Waker, clients: &mut Vec<Client>) -> Result<()> {
+type GrabReq = (Option<(i32, i32, u32, u32)>, mpsc::SyncSender<Result<crate::grab::Rgb>>);
+
+fn run(
+    cfg: &Config,
+    rx: &Receiver<Cmd>,
+    waker: &sys::Waker,
+    damage_gen: &AtomicU64,
+    damage_active: &AtomicBool,
+    clients: &mut Vec<Client>,
+) -> Result<()> {
     let (conn, screen_num) = x11rb::connect(None).context("cannot connect to X display")?;
     if conn.setup().image_byte_order != ImageOrder::LSB_FIRST {
         bail!("unsupported X image byte order");
@@ -871,7 +1089,9 @@ fn run(cfg: &Config, rx: &Receiver<Cmd>, waker: &sys::Waker, clients: &mut Vec<C
 
     let mut grabber = Grabber { conn: &conn, root, region, damage: None, geom: None, frame: Vec::new(), shm: None };
     let mut ev = Events { cursor: true, ..Default::default() };
-    let mut cursor_msg: Option<Message> = None;
+    let mut cursor_cur: Option<(u32, Message)> = None;
+    let mut cursor_cache: VecDeque<(u32, Message)> = VecDeque::with_capacity(MAX_CURSOR_CACHE);
+    let mut pending_grabs: Vec<GrabReq> = Vec::new();
     let mut last_geometry = Instant::now();
     let mut check_geometry = true;
     let mut next_grab = Instant::now();
@@ -892,6 +1112,7 @@ fn run(cfg: &Config, rx: &Receiver<Cmd>, waker: &sys::Waker, clients: &mut Vec<C
                     clients.push(Client::new(id, out, cache, cfg));
                     ev.cursor = true;
                 }
+                Ok(Cmd::Grab { region, reply }) => pending_grabs.push((region, reply)),
                 Ok(cmd) => check_geometry |= handle_cmd(cmd, clients, cfg),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
@@ -900,10 +1121,19 @@ fn run(cfg: &Config, rx: &Receiver<Cmd>, waker: &sys::Waker, clients: &mut Vec<C
         while let Some(e) = conn.poll_for_event()? {
             ev.on(e);
         }
+        if ev.damaged {
+            damage_gen.fetch_add(1, Ordering::Relaxed);
+        }
         clients.retain(|c| !c.dead);
 
         if clients.iter().all(|c| c.paused) {
+            if !pending_grabs.is_empty() {
+                for (reg, reply) in pending_grabs.drain(..) {
+                    let _ = reply.send(grabber.grab_idle_rgb(reg));
+                }
+            }
             if grabber.geom.is_some() {
+                damage_active.store(false, Ordering::Release);
                 grabber.idle()?;
                 // Hand the freed frame buffers back to the OS, not just to malloc.
                 // SAFETY: malloc_trim only releases free memory.
@@ -927,35 +1157,55 @@ fn run(cfg: &Config, rx: &Receiver<Cmd>, waker: &sys::Waker, clients: &mut Vec<C
         let g = grabber.geom.context("no geometry")?;
         if !cfg.poll && grabber.damage.is_none() {
             grabber.start_damage()?;
+            damage_active.store(true, Ordering::Release);
             next_safety = now;
         }
 
         if ev.cursor {
             ev.cursor = false;
-            cursor_msg = cursor_message(&conn)?;
+            cursor_cur = cursor_message(&conn, &mut cursor_cache)?;
             for c in clients.iter_mut() {
                 c.need_cursor = true;
             }
         }
         for c in clients.iter_mut().filter(|c| !c.paused) {
             c.ensure_geom(g);
+            c.flush_cache_clear();
             if c.need_init && c.send(text(serde_json::json!({ "t": "init", "w": g.w, "h": g.h }))) {
                 c.need_init = false;
             }
             if c.need_cursor {
-                c.need_cursor = match &cursor_msg {
-                    Some(m) => !c.send(m.clone()),
+                c.need_cursor = match &cursor_cur {
+                    Some((serial, def_msg)) => {
+                        let msg = if c.seen_cursors.contains(serial) {
+                            let mut hit = Vec::with_capacity(5);
+                            hit.push(MSG_CURSOR_HIT);
+                            hit.extend_from_slice(&serial.to_le_bytes());
+                            Message::Binary(hit.into())
+                        } else {
+                            def_msg.clone()
+                        };
+                        let sent = c.send(msg);
+                        if sent {
+                            if c.seen_cursors.len() >= MAX_CURSOR_CACHE * 2 {
+                                c.seen_cursors.clear();
+                            }
+                            c.seen_cursors.insert(*serial);
+                        }
+                        !sent
+                    }
                     None => false,
                 };
             }
         }
 
-        // Grab once for everyone, when someone can take a frame.
+        // Grab once for everyone, when someone can take a frame (or a helper asked for a grab).
         let any_ready = clients.iter().any(|c| c.can_send(now));
         let full_due = cfg.poll || now >= next_safety;
+        let need_grab_for_helper = !pending_grabs.is_empty() && (ev.damaged || full_due);
         // Just after a key press, don't wait for the next frame slot: the typed letter goes now.
         let typing = clients.iter().any(|c| c.fast(now));
-        if any_ready && (now >= next_grab || (typing && ev.damaged)) && (ev.damaged || full_due) {
+        if (any_ready && (now >= next_grab || (typing && ev.damaged)) && (ev.damaged || full_due)) || need_grab_for_helper {
             let mask = if full_due {
                 next_safety = now + SAFETY_GRAB;
                 grabber.grab_full()?
@@ -963,12 +1213,19 @@ fn run(cfg: &Config, rx: &Receiver<Cmd>, waker: &sys::Waker, clients: &mut Vec<C
                 grabber.grab_damaged()?
             };
             ev.damaged = false;
+            damage_gen.fetch_add(1, Ordering::Relaxed);
             next_grab = now + tick;
             dbg.grabs += 1;
             for c in clients.iter_mut() {
                 for (p, m) in c.pending.iter_mut().zip(&mask) {
                     *p |= *m;
                 }
+            }
+        }
+        // Serve any pending shared-SHM pixel grabs straight out of the live framebuffer.
+        if !pending_grabs.is_empty() {
+            for (reg, reply) in pending_grabs.drain(..) {
+                let _ = reply.send(grabber.slice_rgb(reg));
             }
         }
 
@@ -1071,23 +1328,29 @@ fn video_update(c: &mut Client, frame: &[u8], g: Geom, cfg: &Config, now: Instan
         }
     }
     let enc = c.video.as_mut().expect("encoder just started");
-    if let Err(e) = enc.write(frame) {
-        video_failed(c, &format!("video encoder stopped: {e:#}"));
-        return;
-    }
-    c.in_flight += 1;
-    c.sent_at.push_back(now);
-    c.force = false;
-    c.pending.fill(false);
-    dbg.frames += 1;
-    c.video_repeat = if changed {
-        Some((now + VIDEO_REPEAT_GAP, VIDEO_REPEATS))
-    } else {
-        match c.video_repeat {
-            Some((_, n)) if n > 1 => Some((now + VIDEO_REPEAT_GAP, n - 1)),
-            _ => None,
+    match enc.write(frame) {
+        Ok(video::WriteStatus::Sent) => {
+            c.in_flight += 1;
+            c.sent_at.push_back(now);
+            c.force = false;
+            c.pending.fill(false);
+            dbg.frames += 1;
+            c.video_repeat = if changed {
+                Some((now + VIDEO_REPEAT_GAP, VIDEO_REPEATS))
+            } else {
+                match c.video_repeat {
+                    Some((_, n)) if n > 1 => Some((now + VIDEO_REPEAT_GAP, n - 1)),
+                    _ => None,
+                }
+            };
         }
-    };
+        Ok(video::WriteStatus::Busy) => {
+            // Encoder still busy with the previous frame: leave pending set and retry next tick.
+        }
+        Err(e) => {
+            video_failed(c, &format!("video encoder stopped: {e:#}"));
+        }
+    }
 }
 
 fn video_failed(c: &mut Client, msg: &str) {
@@ -1124,6 +1387,10 @@ fn jpeg_update(
     pointer: &mut dyn FnMut() -> Option<(usize, usize)>,
     dbg: &mut DebugStats,
 ) {
+    // Never emit a frame using the tile cache until a pending MSG_CACHE_CLEAR has been delivered.
+    if !c.flush_cache_clear() {
+        return;
+    }
     let force = std::mem::take(&mut c.force);
     let due_refine = c.next_refine.is_some_and(|t| now >= t);
     let any_pending = force || c.pending.iter().any(|&p| p);
@@ -1183,8 +1450,10 @@ fn jpeg_update(
 
     // A big update: encode and send the tiles around the pointer on their own first. The
     // rest follows in a second message, so the area you are working in appears sooner.
+    // Only split when the outbound queue has room for both halves, avoiding half-dropped updates.
     if n_changed >= SPLIT_MIN_TILES
         && !c.saver
+        && c.out.capacity() >= 2
         && let Some((px, py)) = pointer()
     {
         let (pc, pr) = (px / TILE, py / TILE);
@@ -1239,15 +1508,18 @@ impl Batch {
 /// One band's result: images, cache hits (slot, tile), and finished tiles to remember (hash, tile).
 type BandOut = (Vec<Rect>, Vec<CacheOp>, Vec<(u128, CacheOp)>);
 
+/// One band's slices zipped together for parallel iteration.
+type BandSlice<'a> = (usize, ((&'a mut [u8], &'a mut [Option<Instant>]), &'a [bool]));
+
 /// Copy the `changed` tiles into what the client shows and encode them; with `refine`, also
 /// re-send sharp the lossy tiles that have settled.
 fn encode_tiles(c: &mut Client, frame: &[u8], g: Geom, changed: &[bool], now: Instant, refine: bool, hq: u8) -> Batch {
     let n_changed = changed.iter().filter(|&&b| b).count();
     let (q, half) = (c.q(), c.saver);
-    // Data saver sends half-size pictures: nothing to keep there.
+    // Data saver sends half-size photographic pictures: don't populate the cache there.
     let cache = if half { None } else { c.cache.as_ref() };
     let visible = &c.visible;
-    let band = |(ty, ((band, tiles), changed)): (usize, ((&mut [u8], &mut [Option<Instant>]), &[bool]))| {
+    let band = |(ty, ((band, tiles), changed)): BandSlice<'_>| {
         let vis = &visible[ty * g.cols..(ty + 1) * g.cols];
         encode_band(frame, g, ty, band, tiles, changed, vis, cache, now, q, hq, half, refine)
     };
@@ -1291,6 +1563,8 @@ fn encode_tiles(c: &mut Client, frame: &[u8], g: Geom, changed: &[bool], now: In
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
     Nothing,
+    /// Solid single colour: 4-byte `[0x00, R, G, B]` fill op (zero image decode!).
+    Solid([u8; 3]),
     /// Changed: JPEG at the moving quality, sharpened later.
     Fast,
     /// Changed, few colours: lossless PNG, final.
@@ -1322,6 +1596,7 @@ fn encode_band(
     let y0 = ty * TILE;
     let th = TILE.min(g.h - y0);
     let mut action = vec![Action::Nothing; g.cols];
+    let mut tile_pals: Vec<Option<Vec<u32>>> = vec![None; g.cols];
     let (mut loads, mut finals) = (Vec::new(), Vec::new());
     let op = |slot: u16, tx: usize| CacheOp { slot, x: (tx * TILE) as u16, y: y0 as u16, w: TILE.min(g.w - tx * TILE) as u16, h: th as u16 };
     let hash = |band: &[u8], tx: usize| tile_hash(band, stride, tx * TILE, 0, TILE.min(g.w - tx * TILE), th);
@@ -1343,9 +1618,17 @@ fn encode_band(
                     continue;
                 }
             }
-            // Data saver halves the picture, which blends colours: JPEG only there.
-            if !half && codec::palette(band, stride, tx * TILE, tw, th, FEW_COLOURS).is_some() {
+            // Fast path: 1-colour solid tile takes 4 bytes & zero browser decode.
+            if let Some(rgb) = codec::solid_color(band, stride, tx * TILE, tw, th) {
                 tiles[tx] = None;
+                action[tx] = Action::Solid(rgb);
+                continue;
+            }
+            // Few colours (text on plain background, UI chrome): lossless indexed PNG — kept
+            // sharp even in Data Saver ("readable LTE mode") when compact.
+            if let Some(pal) = codec::palette(band, stride, tx * TILE, tw, th, FEW_COLOURS) {
+                tiles[tx] = None;
+                tile_pals[tx] = Some(pal);
                 action[tx] = Action::Lossless;
             } else {
                 tiles[tx] = Some(now);
@@ -1359,7 +1642,7 @@ fn encode_band(
             }
         }
     }
-    // Merge runs of neighbouring tiles with the same action into one image.
+    // Merge runs of neighbouring tiles with the same action into one rect.
     let mut rects = Vec::new();
     let mut tx = 0;
     while tx < g.cols {
@@ -1382,13 +1665,16 @@ fn encode_band(
         };
         let data = match a {
             Action::Nothing | Action::Cached => continue,
+            Action::Solid([r, g_c, b]) => Some(vec![0x00, r, g_c, b]),
             Action::Fast => encode_jpeg(band, stride, px, pw, th, q, false, half),
             Action::Sharp => encode_jpeg(band, stride, px, pw, th, hq, true, half),
             Action::Lossless => {
-                // Each tile has few colours, but the run together may have up to 256.
-                let png = codec::palette(band, stride, px, pw, th, 256).and_then(|pal| codec::png_indexed(band, stride, px, pw, th, &pal).ok());
+                // Merge per-tile palettes from pass 1 without rescanning the pixels.
+                let merged = codec::merge_palettes(tile_pals[start..tx].iter().filter_map(|p| p.as_deref()), 256);
+                let png = merged.and_then(|pal| codec::png_indexed(band, stride, px, pw, th, &pal).ok());
+                let budget = if half { PNG_BUDGET / 2 } else { PNG_BUDGET };
                 match png {
-                    Some(png) if png.len() <= PNG_BUDGET * (tx - start) => Some(png),
+                    Some(png) if png.len() <= budget * (tx - start) => Some(png),
                     png => {
                         // Large as PNG: JPEG may do better (then it is lossy and sharpened later).
                         let jpeg = encode_jpeg(band, stride, px, pw, th, q, false, half);
@@ -1441,31 +1727,35 @@ fn encode_jpeg(band: &[u8], stride: usize, x: usize, w: usize, h: usize, quality
     let r = if half {
         SCRATCH.with(|s| {
             let mut px = s.borrow_mut();
-            px.clear();
             let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
+            px.resize(hw * hh * 4, 0);
+            let x_off = x * 4;
             for r in 0..hh {
-                let (r0, r1) = (2 * r, (2 * r + 1).min(h - 1));
+                let row0 = &band[(2 * r) * stride + x_off..];
+                let row1 = &band[(2 * r + 1).min(h - 1) * stride + x_off..];
+                let dst_row = &mut px[r * hw * 4..(r + 1) * hw * 4];
                 for c in 0..hw {
-                    let (c0, c1) = (2 * c, (2 * c + 1).min(w - 1));
-                    let at = |rr: usize, cc: usize| r_px(band, stride, x, rr, cc);
-                    let (a, b, d, e) = (at(r0, c0), at(r0, c1), at(r1, c0), at(r1, c1));
-                    for k in 0..4 {
-                        px.push(((a[k] as u16 + b[k] as u16 + d[k] as u16 + e[k] as u16 + 2) / 4) as u8);
+                    let c0 = (2 * c) * 4;
+                    let c1 = (2 * c + 1).min(w - 1) * 4;
+                    let d = c * 4;
+                    for k in 0..3 {
+                        dst_row[d + k] = ((row0[c0 + k] as u16 + row0[c1 + k] as u16 + row1[c0 + k] as u16 + row1[c1 + k] as u16 + 2) >> 2) as u8;
                     }
+                    dst_row[d + 3] = 0;
                 }
             }
-            codec::jpeg(&px, hw, hh, hw * 4, codec::Layout::Bgrx, quality, sharp)
+            let res = codec::jpeg(&px, hw, hh, hw * 4, codec::Layout::Bgrx, quality, sharp);
+            if px.capacity() > 512 * 1024 {
+                px.clear();
+                px.shrink_to(64 * 1024);
+            }
+            res
         })
     } else {
         // Straight from the band: libjpeg-turbo takes a row pitch, so no copy is needed.
         codec::jpeg(&band[x * 4..], w, h, stride, codec::Layout::Bgrx, quality, sharp)
     };
     r.map_err(|e| eprintln!("jpeg encode failed ({w}x{h}): {e:#}")).ok()
-}
-
-fn r_px(band: &[u8], stride: usize, x: usize, r: usize, c: usize) -> [u8; 4] {
-    let o = r * stride + (x + c) * 4;
-    [band[o], band[o + 1], band[o + 2], band[o + 3]]
 }
 
 /// Frame message: [1] [u16 copies] {sx sy w h dx dy}* [u16 rects] {x y w h u32-len image}*
@@ -1478,7 +1768,7 @@ fn frame_message(copies: &[scroll::Shift], b: &Batch) -> Message {
     buf.push(MSG_FRAME);
     buf.extend_from_slice(&(copies.len() as u16).to_le_bytes());
     for c in copies {
-        for v in [c.x, c.src_y, c.w, c.h, c.x, c.dst_y] {
+        for v in [c.src_x, c.src_y, c.w, c.h, c.dst_x, c.dst_y] {
             buf.extend_from_slice(&(v as u16).to_le_bytes());
         }
     }
@@ -1503,11 +1793,16 @@ fn frame_message(copies: &[scroll::Shift], b: &Batch) -> Message {
     Message::Binary(buf.into())
 }
 
-/// Encode the current X cursor as a PNG message (or None if it is empty).
-fn cursor_message(conn: &RustConnection) -> Result<Option<Message>> {
+/// Encode the current X cursor as a serial-cached PNG message `[9][u32 serial][u16 hx][u16 hy][PNG]`,
+/// returning `(serial, Message)`. Reuses already-encoded PNGs for seen serials.
+fn cursor_message(conn: &RustConnection, cache: &mut VecDeque<(u32, Message)>) -> Result<Option<(u32, Message)>> {
     let c = conn.xfixes_get_cursor_image()?.reply()?;
     if c.width == 0 || c.height == 0 {
         return Ok(None);
+    }
+    let serial = c.cursor_serial;
+    if let Some((_, msg)) = cache.iter().find(|(s, _)| *s == serial) {
+        return Ok(Some((serial, msg.clone())));
     }
     // XFixes gives premultiplied ARGB; PNG wants straight RGBA.
     let mut rgba = Vec::with_capacity(c.cursor_image.len() * 4);
@@ -1516,7 +1811,8 @@ fn cursor_message(conn: &RustConnection) -> Result<Option<Message>> {
         let un = |v: u32| if a == 0 { 0 } else { (((v & 0xff) * 255 + a as u32 / 2) / a as u32).min(255) as u8 };
         rgba.extend_from_slice(&[un(p >> 16), un(p >> 8), un(p), a]);
     }
-    let mut buf = vec![MSG_CURSOR];
+    let mut buf = vec![MSG_CURSOR_DEF];
+    buf.extend_from_slice(&serial.to_le_bytes());
     buf.extend_from_slice(&c.xhot.to_le_bytes());
     buf.extend_from_slice(&c.yhot.to_le_bytes());
     {
@@ -1525,18 +1821,24 @@ fn cursor_message(conn: &RustConnection) -> Result<Option<Message>> {
         enc.set_depth(png::BitDepth::Eight);
         enc.write_header()?.write_image_data(&rgba)?;
     }
-    Ok(Some(Message::Binary(buf.into())))
+    let msg = Message::Binary(buf.into());
+    if cache.len() >= MAX_CURSOR_CACHE {
+        cache.pop_front();
+    }
+    cache.push_back((serial, msg.clone()));
+    Ok(Some((serial, msg)))
 }
 
-/// Scroll detection: find a vertical shift between what the client shows and
-/// the new frame, so moved content is copied on the client instead of re-sent.
+/// Scroll & shift detection: find a vertical or horizontal shift between what the client shows
+/// and the new frame, so moved content is copied on the client instead of re-sent.
 mod scroll {
     use super::*;
 
-    /// Copy rows [src_y, src_y+h) to [dst_y, dst_y+h) within columns [x, x+w).
+    /// Copy rectangle `(src_x, src_y, w, h)` to `(dst_x, dst_y, w, h)`.
     #[derive(Clone, Copy, Debug)]
     pub struct Shift {
-        pub x: usize,
+        pub src_x: usize,
+        pub dst_x: usize,
         pub w: usize,
         pub src_y: usize,
         pub dst_y: usize,
@@ -1552,16 +1854,93 @@ mod scroll {
 
     fn hash(row: &[u8]) -> u64 {
         let mut h: u64 = 0x243f_6a88_85a3_08d3;
-        let mut chunks = row.chunks_exact(8);
-        for c in &mut chunks {
-            let v = u64::from_le_bytes(c.try_into().unwrap());
+        let (chunks, rest) = row.as_chunks::<8>();
+        for c in chunks {
+            let v = u64::from_le_bytes(*c);
             h = (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             h ^= h >> 29;
         }
-        for &b in chunks.remainder() {
+        for &b in rest {
             h = (h ^ b as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         }
         h
+    }
+
+    /// Fast horizontal shift detector (for panning wide editors/timelines or horizontal drags).
+    fn detect_horizontal(frame: &[u8], shown: &[u8], g: Geom, tx0: usize, tx1: usize, ty0: usize, ty1: usize) -> Vec<Shift> {
+        if tx1 - tx0 < 3 {
+            return Vec::new();
+        }
+        let (x0, x1) = (tx0 * TILE, (tx1 * TILE).min(g.w));
+        let (y0, y1) = (ty0 * TILE, (ty1 * TILE).min(g.h));
+        let stride = g.stride();
+        let step_y = ((y1 - y0) / 12).max(1);
+        let seg = 32usize; // 32px horizontal block fingerprint
+        let mut votes: HashMap<i64, u32> = HashMap::new();
+        for y in (y0..y1).step_by(step_y) {
+            let base = y * stride;
+            let mut old_pos: HashMap<u64, i64> = HashMap::new();
+            let mut x = x0;
+            while x + seg <= x1 {
+                let h = hash(&shown[base + x * 4..base + (x + seg) * 4]);
+                old_pos.entry(h).and_modify(|v| *v = -1).or_insert(x as i64);
+                x += 8;
+            }
+            let mut x = x0;
+            while x + seg <= x1 {
+                let cur = &frame[base + x * 4..base + (x + seg) * 4];
+                if cur != &shown[base + x * 4..base + (x + seg) * 4]
+                    && let Some(&ox) = old_pos.get(&hash(cur))
+                    && ox >= 0
+                {
+                    let dx = x as i64 - ox;
+                    if dx != 0 {
+                        *votes.entry(dx).or_default() += 1;
+                    }
+                }
+                x += 8;
+            }
+        }
+        let Some((dx, n)) = votes.into_iter().max_by_key(|&(dx, n)| (n, -dx.abs())) else {
+            return Vec::new();
+        };
+        if n < MIN_VOTES {
+            return Vec::new();
+        }
+        let lo = (x0 as i64 + dx.max(0)) as usize;
+        let hi = (x1 as i64 + dx.min(0)) as usize;
+        if hi.saturating_sub(lo) < TILE * 2 {
+            return Vec::new();
+        }
+        // Find contiguous vertical runs of rows where [lo..hi] matches shown[lo-dx..hi-dx].
+        let src_x = (lo as i64 - dx) as usize;
+        let w = hi - lo;
+        let mut copies = Vec::new();
+        let mut start: Option<usize> = None;
+        let mut moved = false;
+        let mut flush = |start: &mut Option<usize>, end: usize, moved: bool| {
+            if let Some(s) = start.take()
+                && moved
+                && end - s >= MIN_RUN
+            {
+                copies.push(Shift { src_x, dst_x: lo, w, src_y: s, dst_y: s, h: end - s });
+            }
+        };
+        for y in y0..y1 {
+            let base = y * stride;
+            let cur = &frame[base + lo * 4..base + hi * 4];
+            if cur == &shown[base + src_x * 4..base + (src_x + w) * 4] {
+                if start.is_none() {
+                    start = Some(y);
+                    moved = false;
+                }
+                moved = moved || cur != &shown[base + lo * 4..base + hi * 4];
+            } else {
+                flush(&mut start, y, moved);
+            }
+        }
+        flush(&mut start, y1, moved);
+        copies
     }
 
     pub fn detect(frame: &[u8], shown: &[u8], g: Geom, changed: &[bool]) -> Vec<Shift> {
@@ -1574,8 +1953,11 @@ mod scroll {
             ty0 = ty0.min(ty);
             ty1 = ty1.max(ty + 1);
         }
-        if tx0 == usize::MAX || ty1 - ty0 < 3 {
+        if tx0 == usize::MAX {
             return Vec::new();
+        }
+        if ty1 - ty0 < 3 {
+            return detect_horizontal(frame, shown, g, tx0, tx1, ty0, ty1);
         }
         let (y0, y1) = (ty0 * TILE, (ty1 * TILE).min(g.h));
         let stride = g.stride();
@@ -1624,10 +2006,10 @@ mod scroll {
                 a
             });
         let Some((dy, n)) = votes.into_iter().max_by_key(|&(dy, n)| (n, -dy.abs())) else {
-            return Vec::new();
+            return detect_horizontal(frame, shown, g, tx0, tx1, ty0, ty1);
         };
         if n < MIN_VOTES || dy == 0 {
-            return Vec::new();
+            return detect_horizontal(frame, shown, g, tx0, tx1, ty0, ty1);
         }
 
         // In each column, the longest run of rows that the shift explains
@@ -1671,14 +2053,17 @@ mod scroll {
                 continue;
             }
             let (x, w) = col(tx);
-            let copy = Shift { x, w, src_y: (a as i64 - dy) as usize, dst_y: a, h: b - a };
+            let copy = Shift { src_x: x, dst_x: x, w, src_y: (a as i64 - dy) as usize, dst_y: a, h: b - a };
             // Merge with the column to the left when the rows match.
             match copies.last_mut() {
-                Some(p) if p.x + p.w == copy.x && p.src_y == copy.src_y && p.dst_y == copy.dst_y && p.h == copy.h => {
+                Some(p) if p.src_x == p.dst_x && p.dst_x + p.w == copy.dst_x && p.src_y == copy.src_y && p.dst_y == copy.dst_y && p.h == copy.h => {
                     p.w += copy.w
                 }
                 _ => copies.push(copy),
             }
+        }
+        if copies.is_empty() {
+            return detect_horizontal(frame, shown, g, tx0, tx1, ty0, ty1);
         }
         copies
     }
@@ -1690,20 +2075,36 @@ mod scroll {
         let before = lossy.to_vec();
         let mut touched = vec![false; g.tiles()];
         for c in copies {
-            let rows: Box<dyn Iterator<Item = usize>> =
-                if c.dst_y > c.src_y { Box::new((0..c.h).rev()) } else { Box::new(0..c.h) };
-            for r in rows {
-                let src = (c.src_y + r) * stride + c.x * 4;
-                let dst = (c.dst_y + r) * stride + c.x * 4;
-                shown.copy_within(src..src + c.w * 4, dst);
+            let row_bytes = c.w * 4;
+            if c.dst_y > c.src_y {
+                for r in (0..c.h).rev() {
+                    let src = (c.src_y + r) * stride + c.src_x * 4;
+                    let dst = (c.dst_y + r) * stride + c.dst_x * 4;
+                    shown.copy_within(src..src + row_bytes, dst);
+                }
+            } else {
+                for r in 0..c.h {
+                    let src = (c.src_y + r) * stride + c.src_x * 4;
+                    let dst = (c.dst_y + r) * stride + c.dst_x * 4;
+                    shown.copy_within(src..src + row_bytes, dst);
+                }
             }
-            for tx in c.x / TILE..(c.x + c.w).div_ceil(TILE) {
+            for tx in c.dst_x / TILE..(c.dst_x + c.w).div_ceil(TILE) {
+                let left = (tx * TILE).max(c.dst_x);
+                let right = ((tx + 1) * TILE).min(c.dst_x + c.w);
+                let (sx0, sx1) = (left - c.dst_x + c.src_x, right - c.dst_x + c.src_x);
                 for ty in c.dst_y / TILE..(c.dst_y + c.h).div_ceil(TILE) {
-                    // Source rows that land in this tile.
                     let top = (ty * TILE).max(c.dst_y);
                     let bot = ((ty + 1) * TILE).min(c.dst_y + c.h);
-                    let (s0, s1) = (top - c.dst_y + c.src_y, bot - c.dst_y + c.src_y);
-                    let src_lossy = (s0 / TILE..s1.div_ceil(TILE)).any(|sy| before[sy * g.cols + tx].is_some());
+                    let (sy0, sy1) = (top - c.dst_y + c.src_y, bot - c.dst_y + c.src_y);
+                    let mut src_lossy = false;
+                    for sy in sy0 / TILE..sy1.div_ceil(TILE) {
+                        for sx in sx0 / TILE..sx1.div_ceil(TILE) {
+                            if before[sy * g.cols + sx].is_some() {
+                                src_lossy = true;
+                            }
+                        }
+                    }
                     let t = ty * g.cols + tx;
                     if src_lossy || lossy[t].is_some() {
                         lossy[t] = Some(now);
@@ -2015,5 +2416,68 @@ mod tests {
         assert!(c.ready());
         c.in_flight += 1;
         assert!(!c.ready());
+    }
+
+    #[test]
+    fn solid_tiles_encode_as_four_byte_fills() {
+        let g = Geom::new(128, 64);
+        let mut f = vec![0u8; g.bytes()];
+        for p in f.chunks_exact_mut(4) {
+            p.copy_from_slice(&[30, 20, 10, 0]); // BGRX -> RGB (10, 20, 30)
+        }
+        let (mut c, mut rx, cfg) = setup(g);
+        jpeg_update(&mut c, &f, g, &cfg, Instant::now(), &mut || None, &mut DebugStats::default());
+        let Message::Binary(b) = rx.try_recv().unwrap() else { panic!("binary") };
+        let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+        assert_eq!(u16_at(3), 1, "merged into 1 solid rect");
+        let len = u32::from_le_bytes([b[13], b[14], b[15], b[16]]);
+        assert_eq!(len, 4);
+        assert_eq!(&b[17..21], &[0x00, 10, 20, 30]);
+    }
+
+    #[test]
+    fn horizontal_scroll_detects_shift() {
+        let g = Geom::new(320, 128);
+        let paint_x = |offset: usize| {
+            let mut buf = vec![0u8; g.bytes()];
+            for y in 0..g.h {
+                for x in 0..g.w {
+                    let v = ((x + offset) * 13 + y * 5) as u32;
+                    let o = (y * g.w + x) * 4;
+                    buf[o..o + 4].copy_from_slice(&(v.wrapping_mul(2654435761)).to_le_bytes());
+                }
+            }
+            buf
+        };
+        let old = paint_x(0);
+        let new = paint_x(40); // moved left by 40px
+        let changed = vec![true; g.tiles()];
+        let copies = scroll::detect(&new, &old, g, &changed);
+        assert!(!copies.is_empty(), "horizontal shift should be detected");
+        assert!(copies.iter().all(|c| c.src_x == c.dst_x + 40 && c.src_y == c.dst_y));
+    }
+
+    #[test]
+    fn sticky_cache_clear_retries_after_channel_full() {
+        let g = Geom::new(64, 64);
+        let cfg = Config { fps: 30, quality: 70, hq_quality: 90, poll: false, no_scroll: true };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut c = Client::new(1, tx, 16, &cfg);
+        let _ = rx.try_recv(); // initial quality message
+        c.ensure_geom(g);
+        let _ = rx.try_recv(); // cache clear from ensure_geom/reset
+        // Fill the 1-slot channel so clear_cache cannot deliver immediately.
+        assert!(c.send(Message::Binary(vec![0].into())));
+        c.clear_cache();
+        assert!(c.need_cache_clear, "must remain sticky while channel is full");
+        // While full, jpeg_update must not send a frame ahead of MSG_CACHE_CLEAR.
+        let f = text_frame(g, 3);
+        jpeg_update(&mut c, &f, g, &cfg, Instant::now(), &mut || None, &mut DebugStats::default());
+        assert!(c.need_cache_clear);
+        // Drain the dummy message; next flush delivers MSG_CACHE_CLEAR first.
+        let _ = rx.try_recv();
+        assert!(c.flush_cache_clear());
+        assert!(!c.need_cache_clear);
+        assert_eq!(rx.try_recv().unwrap(), Message::Binary(vec![MSG_CACHE_CLEAR].into()));
     }
 }

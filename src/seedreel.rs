@@ -318,6 +318,30 @@ impl Engine {
         s.declined.retain(|(pid, start)| stat(*pid).is_some_and(|p| p.start == *start));
     }
 
+    /// Ask Seedreel's engine to gracefully cancel a running job (used by memory alerts).
+    pub async fn cancel_job(&self, id: &str) -> anyhow::Result<()> {
+        if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') || id.is_empty() {
+            anyhow::bail!("bad job id");
+        }
+        let port = self.port();
+        let mut req = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/engine/jobs/{id}/cancel"))
+            .body(Body::empty())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        *req.headers_mut() = request_headers(&HeaderMap::new(), port);
+        let (res, _keep) = send(port, req, Duration::from_secs(5)).await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        if !res.status().is_success() {
+            anyhow::bail!("engine returned {}", res.status());
+        }
+        Ok(())
+    }
+
+    /// Running jobs snapshot for command palette / status pill.
+    pub fn running(&self) -> Vec<Job> {
+        self.lock().jobs.clone()
+    }
+
     /// How a job ended ("finished", "failed", "cancelled"), once the engine has noticed.
     pub async fn outcome(&self, id: &str) -> Option<String> {
         for i in 0..2 {

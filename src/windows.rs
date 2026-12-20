@@ -133,6 +133,19 @@ impl X {
     }
 }
 
+/// All currently visible top-level windows, top to bottom (for command palette search).
+pub fn list() -> Result<Vec<Win>> {
+    let xc = X::open()?;
+    Ok(xc
+        .stack()
+        .into_iter()
+        .rev()
+        .filter(|&w| xc.showing(w))
+        .filter_map(|w| xc.geometry(w))
+        .filter(|g| !g.title.is_empty())
+        .collect())
+}
+
 /// The topmost window under the screen point (x, y).
 pub fn at(x: i32, y: i32) -> Result<Option<Win>> {
     let xc = X::open()?;

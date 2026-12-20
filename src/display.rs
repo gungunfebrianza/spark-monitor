@@ -132,6 +132,8 @@ impl Saved {
 pub struct Display {
     saved: Mutex<Saved>,
     phone: Mutex<Option<Phone>>,
+    /// Serializes xrandr/gsettings mutations so concurrent phone/resolution requests cannot race.
+    op: Mutex<()>,
 }
 
 fn saved_path() -> Option<PathBuf> {
@@ -143,10 +145,7 @@ fn persist(s: &Saved) {
     if s.is_empty() {
         let _ = std::fs::remove_file(&p);
     } else if let Ok(json) = serde_json::to_vec(s) {
-        let tmp = p.with_extension("tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
-        }
+        let _ = crate::persist::atomic_write(&p, &json, 0o644);
     }
 }
 
@@ -202,6 +201,7 @@ impl Display {
 
     /// Switch the main output to `mode` ("WxH"). Returns true if it changed.
     pub fn set(&self, mode: &str) -> Result<bool> {
+        let _op = self.op.lock().unwrap_or_else(|e| e.into_inner());
         let m = self.modes()?;
         if !m.list.iter().any(|x| x == mode) {
             bail!("unsupported mode {mode}");
@@ -223,8 +223,9 @@ impl Display {
 
     /// Apply a phone layout (or Off: put rotation and scale back). Returns true if anything changed.
     pub fn set_phone(&self, p: Phone) -> Result<bool> {
+        let _op = self.op.lock().unwrap_or_else(|e| e.into_inner());
         if p == Phone::Off {
-            let changed = self.restore_phone()?;
+            let changed = self.restore_phone_locked()?;
             *self.phone.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return Ok(changed);
         }
@@ -254,15 +255,11 @@ impl Display {
         Ok(changed)
     }
 
-    fn restore_phone(&self) -> Result<bool> {
+    fn restore_phone_locked(&self) -> Result<bool> {
+        // Read first, apply xrandr/gsettings, and ONLY clear restore.json after both succeed.
         let (output, rotation, scaling, text) = {
-            let mut s = self.saved();
-            let r = (s.output.clone(), s.rotation.take(), s.scaling.take(), s.text_scaling.take());
-            if s.mode.is_none() {
-                s.output = None;
-            }
-            persist(&s);
-            r
+            let s = self.saved();
+            (s.output.clone(), s.rotation.clone(), s.scaling, s.text_scaling)
         };
         let mut changed = false;
         if let (Some(o), Some(r)) = (&output, &rotation) {
@@ -273,22 +270,39 @@ impl Display {
             set_scaling(f, t)?;
             changed = true;
         }
+        if changed || rotation.is_some() || scaling.is_some() {
+            let mut s = self.saved();
+            s.rotation = None;
+            s.scaling = None;
+            s.text_scaling = None;
+            if s.mode.is_none() {
+                s.output = None;
+            }
+            persist(&s);
+        }
         Ok(changed)
     }
 
     /// Put back everything changed since the first change: resolution, rotation, scale.
     pub fn restore(&self) -> Result<bool> {
-        let phone = self.restore_phone()?;
+        let _op = self.op.lock().unwrap_or_else(|e| e.into_inner());
+        let phone = self.restore_phone_locked()?;
         *self.phone.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let mut s = self.saved();
-        let mode = match (s.output.take(), s.mode.take()) {
+        let (output, mode_val) = {
+            let s = self.saved();
+            (s.output.clone(), s.mode.clone())
+        };
+        let mode = match (output, mode_val) {
             (Some(output), Some(mode)) => {
                 xrandr(&["--output", &output, "--mode", &mode])?;
+                let mut s = self.saved();
+                s.output = None;
+                s.mode = None;
+                persist(&s);
                 true
             }
             _ => false,
         };
-        persist(&s);
         Ok(phone || mode)
     }
 

@@ -31,11 +31,55 @@ pub struct Settings {
     pub shell: bool,
     /// Seedreel's engine port (seedreel.rs); 0 = `SEEDREEL_ENGINE_PORT`, else 7870.
     pub seedreel_port: u16,
+    /// Optional privacy automation: sleep physical monitor via DDC/CI while remote viewers are active.
+    pub auto_standby_monitor: bool,
+}
+
+#[derive(Deserialize, Default, Debug)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SettingsPatch {
+    pub lock_on_leave: Option<bool>,
+    pub lock_after_min: Option<u32>,
+    pub memory_guard: Option<bool>,
+    pub guard_gb: Option<u32>,
+    pub replay: Option<bool>,
+    pub replay_hours: Option<u32>,
+    pub doctor: Option<bool>,
+    pub shell: Option<bool>,
+    pub seedreel_port: Option<u16>,
+    /// Optional privacy automation: put the physical monitor into standby over DDC/CI while a remote viewer is active.
+    pub auto_standby_monitor: Option<bool>,
+}
+
+impl Settings {
+    pub fn apply_patch(&mut self, p: SettingsPatch) {
+        if let Some(v) = p.lock_on_leave { self.lock_on_leave = v; }
+        if let Some(v) = p.lock_after_min { self.lock_after_min = v; }
+        if let Some(v) = p.memory_guard { self.memory_guard = v; }
+        if let Some(v) = p.guard_gb { self.guard_gb = v; }
+        if let Some(v) = p.replay { self.replay = v; }
+        if let Some(v) = p.replay_hours { self.replay_hours = v; }
+        if let Some(v) = p.doctor { self.doctor = v; }
+        if let Some(v) = p.shell { self.shell = v; }
+        if let Some(v) = p.seedreel_port { self.seedreel_port = v; }
+        if let Some(v) = p.auto_standby_monitor { self.auto_standby_monitor = v; }
+    }
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { lock_on_leave: true, lock_after_min: 3, memory_guard: true, guard_gb: 0, replay: true, replay_hours: 6, doctor: true, shell: true, seedreel_port: 0 }
+        Self {
+            lock_on_leave: true,
+            lock_after_min: 3,
+            memory_guard: true,
+            guard_gb: 0,
+            replay: true,
+            replay_hours: 6,
+            doctor: true,
+            shell: true,
+            seedreel_port: 0,
+            auto_standby_monitor: false,
+        }
     }
 }
 
@@ -51,7 +95,7 @@ pub struct Guard {
 
 impl Guard {
     pub fn load() -> Self {
-        let s = std::fs::read(path()).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default();
+        let s = crate::persist::load_json_or_default(&path());
         Self { settings: Mutex::new(s), inhibitor: Mutex::new(None) }
     }
 
@@ -62,11 +106,7 @@ impl Guard {
     pub fn save(&self, s: Settings) {
         *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = s.clone();
         if let Ok(t) = serde_json::to_vec_pretty(&s) {
-            let p = path();
-            if let Some(d) = p.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
-            let _ = std::fs::write(p, t);
+            let _ = crate::persist::atomic_write(&path(), &t, 0o644);
         }
     }
 
@@ -106,26 +146,61 @@ fn loginctl(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// The graphical session this desktop belongs to.
+static SESSION_CACHE: Mutex<Option<(std::time::Instant, String)>> = Mutex::new(None);
+const SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn invalidate_session() {
+    *SESSION_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The graphical session this desktop belongs to (cached for 60s and invalidated on error
+/// so GDM restarts creating a new session ID self-heal immediately).
 fn session() -> Result<String> {
+    {
+        let g = SESSION_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, s)) = g.as_ref()
+            && at.elapsed() < SESSION_TTL
+        {
+            return Ok(s.clone());
+        }
+    }
     let uid = unsafe { libc::getuid() };
     let s = loginctl(&["show-user", &uid.to_string(), "-p", "Display", "--value"])?;
     if s.is_empty() {
         bail!("no graphical session");
     }
+    *SESSION_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), s.clone()));
     Ok(s)
 }
 
+fn loginctl_session(args_before: &[&str], args_after: &[&str]) -> Result<String> {
+    let run_once = || -> Result<String> {
+        let s = session()?;
+        let mut args: Vec<&str> = Vec::with_capacity(args_before.len() + 1 + args_after.len());
+        args.extend_from_slice(args_before);
+        args.push(&s);
+        args.extend_from_slice(args_after);
+        loginctl(&args)
+    };
+    match run_once() {
+        Ok(v) => Ok(v),
+        Err(_) => {
+            invalidate_session();
+            run_once()
+        }
+    }
+}
+
 pub fn locked() -> bool {
-    session().and_then(|s| loginctl(&["show-session", &s, "-p", "LockedHint", "--value"])).is_ok_and(|v| v == "yes")
+    loginctl_session(&["show-session"], &["-p", "LockedHint", "--value"]).is_ok_and(|v| v == "yes")
 }
 
 pub fn lock() -> Result<()> {
-    loginctl(&["lock-session", &session()?]).map(|_| ())
+    loginctl_session(&["lock-session"], &[]).map(|_| ())
 }
 
 pub fn unlock() -> Result<()> {
-    loginctl(&["unlock-session", &session()?]).map(|_| ())
+    loginctl_session(&["unlock-session"], &[]).map(|_| ())
 }
 
 // ---------- memory ----------
@@ -174,7 +249,9 @@ pub fn protected(name: &str) -> bool {
 }
 
 /// Stop a process (only one of ours, and not part of the desktop): SIGTERM, then SIGKILL.
+/// Uses pidfd_open + pidfd_send_signal when available to eliminate PID-reuse races.
 pub fn stop_process(pid: u32, start: u64) -> Result<String> {
+    let pfd = crate::sys::PidFd::open(pid);
     let (name, s) = crate::alerts::proc_info(pid).context("it has already ended")?;
     if s != start {
         bail!("it has already ended");
@@ -184,13 +261,31 @@ pub fn stop_process(pid: u32, start: u64) -> Result<String> {
     if uid != unsafe { libc::getuid() } || protected(&name) || pid == std::process::id() {
         bail!("{name} is part of the desktop or another user's: not stopped");
     }
-    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(8));
-        if crate::alerts::proc_info(pid).is_some_and(|(_, s)| s == start) {
+    let sent = match &pfd {
+        Some(fd) => fd.send_signal(libc::SIGTERM),
+        None => unsafe { libc::kill(pid as i32, libc::SIGTERM) == 0 },
+    };
+    if !sent {
+        bail!("could not signal {name}");
+    }
+    let escalate = move || {
+        if let Some(fd) = pfd {
+            let _ = fd.send_signal(libc::SIGKILL);
+        } else if crate::alerts::proc_info(pid).is_some_and(|(_, cur)| cur == start) {
             unsafe { libc::kill(pid as i32, libc::SIGKILL) };
         }
-    });
+    };
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            escalate();
+        });
+    } else {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            escalate();
+        });
+    }
     Ok(name)
 }
 
@@ -207,5 +302,11 @@ mod tests {
         assert!(!status.success(), "stopped by a signal");
         assert!(super::stop_process(1, crate::alerts::proc_info(1).map_or(0, |p| p.1)).is_err(), "never init or other users' processes");
         assert!(super::protected("gnome-shell") && super::protected("Xorg") && !super::protected("node"));
+        let mut s = super::Settings::default();
+        let patch: super::SettingsPatch = serde_json::from_str(r#"{"replayHours":12,"autoStandbyMonitor":true}"#).unwrap();
+        s.apply_patch(patch);
+        assert_eq!(s.replay_hours, 12);
+        assert!(s.auto_standby_monitor);
+        assert!(s.memory_guard, "unspecified fields must remain untouched");
     }
 }

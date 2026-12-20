@@ -274,10 +274,20 @@
   .dlg .what { background: var(--bar); border: 1px solid var(--line); border-radius: 6px; padding: 8px; word-break: break-all; max-height: 140px; overflow: auto; }
   /* replay */
   #replay { position: fixed; inset: 0; z-index: 40; background: #000; display: flex; flex-direction: column; }
+  #replay .hud { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; padding: 6px 12px; background: rgba(20,23,28,.92); border-bottom: 1px solid var(--line); font-size: 11px; color: var(--dim); }
+  #replay .hud b { color: var(--text); font-weight: 500; }
+  #replay .hud .ev { color: var(--warn); cursor: pointer; text-decoration: underline; }
   #replay img { flex: 1; min-height: 0; width: 100%; object-fit: contain; }
+  #replay .heat { height: 22px; width: 100%; background: #101318; display: block; cursor: pointer; }
   #replay .ctrl { display: flex; gap: 8px; align-items: center; padding: 8px 10px calc(8px + env(safe-area-inset-bottom)); background: var(--raise); }
   #replay input[type=range] { flex: 1; accent-color: var(--accent); }
   #replay .when { min-width: 7.5em; text-align: center; font-variant-numeric: tabular-nums; }
+  #diag-pop { position: fixed; top: calc(var(--barh) + 6px); right: 12px; z-index: 35; background: var(--raise); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; width: 250px; box-shadow: 0 10px 28px rgba(0,0,0,.5); line-height: 1.6; }
+  #diag-pop b { color: var(--text); }
+  th.sort { cursor: pointer; user-select: none; } th.sort:hover, th.sort.on { color: var(--accent); }
+  td .stopbtn { background: none; border: 0; cursor: pointer; padding: 0 3px; color: var(--dim); }
+  td .stopbtn:hover { color: var(--bad); }
+  .gpubadge { font-size: 10px; color: var(--accent); margin-left: 4px; }
   /* the phone screen's app launcher */
   .apps { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 6px; padding: 6px 4px; }
   .apps button { background: var(--bar); border: 1px solid var(--line); border-radius: 8px; color: var(--text); padding: 8px 6px; min-height: 52px;
@@ -308,7 +318,7 @@
     <span class="chip" id="c-power"><b id="s-power">–</b></span>
   </div>
   <div class="spacer"></div>
-  <div class="stats" title="Frames per second · bandwidth · round-trip latency">
+  <div class="stats" id="stream-stats" style="cursor:pointer" title="Click for live stream diagnostics · frames/s · bandwidth · round-trip latency">
     <span><b id="s-fps">0</b> fps</span><span><b id="s-bw">0</b></span><span title="Data used this session"><b id="s-data">0 MB</b></span>
     <span class="chip"><span class="ldot" id="rtt-dot"></span><b id="s-rtt">–</b></span>
   </div>
@@ -422,8 +432,8 @@
     <div class="meter"><div class="lab"><span>Memory</span><b id="m-mem">–</b></div><div class="track"><div class="fill" id="f-mem"></div></div></div>
     <div class="meter"><div class="lab"><span>Disk (/)</span><b id="m-disk">–</b></div><div class="track"><div class="fill" id="f-disk"></div></div></div>
     <div class="info" id="info"></div>
-    <div class="sect"><span>Top processes (CPU, % of one core)</span></div>
-    <table><thead><tr><th>Process</th><th class="n">PID</th><th class="n">CPU</th><th class="n">Memory</th><th title="Tell my phone when it ends"></th></tr></thead><tbody id="procs"></tbody></table>
+    <div class="sect"><span>Top processes (<span id="proc-sort-lbl">CPU</span>)</span></div>
+    <table><thead><tr><th>Process</th><th class="n">PID</th><th class="n sort on" id="th-cpu" title="Sort by CPU">CPU</th><th class="n sort" id="th-mem" title="Sort by Memory">Memory</th><th title="Watch / Stop"></th></tr></thead><tbody id="procs"></tbody></table>
     <div class="sect"><span>Phone alerts</span><button class="tb" id="al-test">Send test</button></div>
     <div class="alerts">
       <div class="note" id="al-via">…</div>
@@ -463,6 +473,7 @@
 
       <div class="sect" id="sp-monsect"><span>Monitor <span class="pill" id="sp-monstate">…</span></span><button class="tb" id="sp-monre">Check again</button></div>
       <div class="list" id="sp-mon"></div>
+      <label>Sleep physical monitor while viewing remotely <input type="checkbox" id="sp-monauto"></label>
       <div class="note" id="sp-monnote">Hand the monitor to another computer without its buttons (DDC/CI, needs the HDMI cable in). Name each input once, e.g. Spark, PC, Mac.</div>
 
       <div class="sect"><span>Desktop Doctor <span class="pill" id="sp-docstate">…</span></span><button class="tb" id="sp-docfix">Restart desktop</button></div>
@@ -512,6 +523,12 @@ const PHONE_SCREEN = location.pathname.startsWith("/phone");
 const EMBED = !!window.ReactNativeWebView;
 const hasVideo = "VideoDecoder" in window;
 
+// ---------- safe storage ----------
+const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+const lsDel = (k) => { try { localStorage.removeItem(k); } catch {} };
+const lsJSON = (k, fallback) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : fallback; } catch { return fallback; } };
+
 // ---------- settings ----------
 const coarse = matchMedia("(pointer: coarse)").matches;
 // A phone: tabs at the bottom, sheets, pause while another tab is shown.
@@ -519,9 +536,9 @@ const mobile = coarse && Math.min(screen.width, screen.height) < 600;
 if (mobile) document.body.classList.add("m");
 const settings = Object.assign({ fit: true, cmdCtrl: isMac, mode: "auto", res: "native", panel: null, tab: "monitor", touch: "trackpad",
   phone: "off", phoneAuto: false, saver: "auto", mbtn: true },
-  JSON.parse(localStorage.getItem("sm-settings") || "{}"));
+  lsJSON("sm-settings", {}));
 if (settings.mode === "video" && !hasVideo) settings.mode = "auto";
-const save = () => localStorage.setItem("sm-settings", JSON.stringify(settings));
+const save = () => lsSet("sm-settings", JSON.stringify(settings));
 $("cmd-wrap").hidden = !isMac;
 $("cmd").checked = settings.cmdCtrl;
 $("mode").value = settings.mode;
@@ -637,32 +654,43 @@ let drawn = 0;   // frames drawn since the page opened (frames above is per seco
 // Everything drawn on the screen canvas goes through one painter, strictly in order. It runs in
 // a worker (OffscreenCanvas) when the browser can, so a busy page (menus, graphs, a slow phone)
 // never holds up the picture; otherwise on the page. Self-contained: the worker gets its source.
-function makePainter(c2d) {
+function makePainter(c2d, maxSlots = 1024) {
   let chain = Promise.resolve();
-  // Tile memory (capture.rs): finished tiles kept in a 2048×2048 atlas, 32×32 slots of 64 px.
+  // Tile memory (capture.rs): finished tiles kept in a square atlas sized for maxSlots of 64 px.
   let atlas = null;
-  const slot = (n) => [(n % 32) * 64, Math.floor(n / 32) * 64];
+  const grid = Math.max(1, Math.ceil(Math.sqrt(Math.max(1, maxSlots))));
+  const slot = (n) => [(n % grid) * 64, Math.floor(n / grid) * 64];
   const then = (f) => { const p = chain.then(f); chain = p.catch(() => {}); return p; };
   return {
     size(w, h) { then(() => { c2d.canvas.width = w; c2d.canvas.height = h; }); },
-    // A frame message ([1][copies][rects], see capture.rs): decode now, draw in order.
+    clearCache() { then(() => { if (atlas) { atlas.canvas.width = 0; atlas.canvas.height = 0; atlas = null; } }); },
+    // A frame message ([1][copies][rects][loads][saves], see capture.rs): decode now, draw in order.
     frame(buf, done) {
+      const t0 = performance.now();
       const dv = new DataView(buf);
       let off = 1;
       const nc = dv.getUint16(off, true); off += 2;
       const copies = [];
       for (let i = 0; i < nc; i++, off += 12) copies.push([0, 2, 4, 6, 8, 10].map((k) => dv.getUint16(off + k, true)));
       const n = dv.getUint16(off, true); off += 2;
-      const jobs = [];
+      const jobs = [], fills = [];
+      let nPng = 0, nJpeg = 0;
       for (let i = 0; i < n; i++) {
         const x = dv.getUint16(off, true), y = dv.getUint16(off + 2, true), w = dv.getUint16(off + 4, true), h = dv.getUint16(off + 6, true);
         const len = dv.getUint32(off + 8, true);
         off += 12;
         const img = new Uint8Array(buf, off, len);
         off += len;
-        // Lossless areas come as PNG, the rest as JPEG.
-        const type = img[0] === 0x89 ? "image/png" : "image/jpeg";
-        jobs.push(createImageBitmap(new Blob([img], { type })).then((bm) => [x, y, w, h, bm]));
+        if (len === 4 && img[0] === 0x00) {
+          // 4-byte solid fill op: [0x00, R, G, B] — zero image decode!
+          fills.push([x, y, w, h, `rgb(${img[1]},${img[2]},${img[3]})`]);
+        } else {
+          // Lossless areas come as PNG, the rest as JPEG.
+          const isPng = img[0] === 0x89;
+          if (isPng) nPng++; else nJpeg++;
+          const type = isPng ? "image/png" : "image/jpeg";
+          jobs.push(createImageBitmap(new Blob([img], { type })).then((bm) => [x, y, w, h, bm]));
+        }
       }
       // Then: tiles to draw from the cache, and tiles to keep in it.
       const loads = [], saves = [];
@@ -672,76 +700,111 @@ function makePainter(c2d) {
           for (let i = 0; i < k; i++, off += 10) list.push([0, 2, 4, 6, 8].map((j) => dv.getUint16(off + j, true)));
         }
       }
-      const decoded = Promise.all(jobs);
+      const decoded = Promise.allSettled(jobs);
       then(async () => {
         let ok = true;
+        const settled = await decoded;
         try {
           const cv = c2d.canvas;
           for (const [sx, sy, w, h, dx, dy] of copies) c2d.drawImage(cv, sx, sy, w, h, dx, dy, w, h);
-          for (const [x, y, w, h, bm] of await decoded) {
-            if (bm.width === w && bm.height === h) c2d.drawImage(bm, x, y); else c2d.drawImage(bm, x, y, w, h);
-            bm.close();
+          for (const [x, y, w, h, style] of fills) { c2d.fillStyle = style; c2d.fillRect(x, y, w, h); }
+          for (const r of settled) {
+            if (r.status === "fulfilled") {
+              const [x, y, w, h, bm] = r.value;
+              if (bm.width === w && bm.height === h) c2d.drawImage(bm, x, y); else c2d.drawImage(bm, x, y, w, h);
+            } else {
+              ok = false;
+              console.error("tile decode failed", r.reason);
+            }
           }
-          if (loads.length || saves.length) {
-            if (!atlas) atlas = new OffscreenCanvas(2048, 2048).getContext("2d", { alpha: false });
+          if (ok && (loads.length || saves.length)) {
+            if (!atlas) atlas = new OffscreenCanvas(grid * 64, grid * 64).getContext("2d", { alpha: false });
             for (const [n, x, y, w, h] of loads) { const [ax, ay] = slot(n); c2d.drawImage(atlas.canvas, ax, ay, w, h, x, y, w, h); }
             for (const [n, x, y, w, h] of saves) { const [ax, ay] = slot(n); atlas.drawImage(cv, x, y, w, h, ax, ay, w, h); }
           }
         } catch (err) { console.error(err); ok = false; }
-        done(ok);
+        finally {
+          // Always close every decoded ImageBitmap to avoid GPU texture leaks even on partial errors.
+          for (const r of settled) { if (r.status === "fulfilled") try { r.value[4].close(); } catch {} }
+        }
+        done(ok, { ms: performance.now() - t0, copies: copies.length, fills: fills.length, png: nPng, jpeg: nJpeg, loads: loads.length, saves: saves.length });
       });
     },
     video(f, done) {
-      then(() => { c2d.drawImage(f, 0, 0, c2d.canvas.width, c2d.canvas.height); f.close(); done(true); });
+      then(() => {
+        const t0 = performance.now();
+        let ok = true;
+        try { c2d.drawImage(f, 0, 0, c2d.canvas.width, c2d.canvas.height); }
+        catch (err) { console.error(err); ok = false; }
+        finally { try { f.close(); } catch {} }
+        done(ok, { ms: performance.now() - t0, video: 1 });
+      });
     },
     // A copy of part of the screen (the magnifier, pop-out), after everything queued is drawn.
     peek(x, y, w, h) { return then(() => createImageBitmap(c2d.canvas, x, y, w, h)); },
   };
 }
 
+const streamDiag = { loads: 0, saves: 0, copies: 0, fills: 0, png: 0, jpeg: 0, video: 0, decodeMs: 0, decodeN: 0 };
 const paint = (() => {
-  const done = (ok) => { if (!ok) send({ t: "r" }); frames++; drawn++; send({ t: "ack" }); };
+  const cacheSlots = typeof OffscreenCanvas === "function" && !/[?&]cache=0\b/.test(location.search) ? 1024 : 0;
+  const done = (ok, info) => {
+    if (!ok) send({ t: "r" });
+    if (info) {
+      streamDiag.loads += info.loads || 0; streamDiag.saves += info.saves || 0;
+      streamDiag.copies += info.copies || 0; streamDiag.fills += info.fills || 0;
+      streamDiag.png += info.png || 0; streamDiag.jpeg += info.jpeg || 0;
+      streamDiag.video += info.video || 0;
+      if (info.ms != null) { streamDiag.decodeMs = streamDiag.decodeN ? streamDiag.decodeMs * 0.8 + info.ms * 0.2 : info.ms; streamDiag.decodeN++; }
+    }
+    frames++; drawn++; send({ t: "ack" });
+  };
   let worker = null, local = null, peeks = 0;
   const waiting = new Map();
+  const flushWaiting = () => { for (const [, r] of waiting) r(null); waiting.clear(); };
   if (canvas.transferControlToOffscreen && window.Worker && !/[?&]draw=page\b/.test(location.search)) {
     try {
       const src = `"use strict";
 ${makePainter.toString()}
 let p = null;
 self.onmessage = (e) => {
-  const m = e.data, done = (ok) => self.postMessage({ t: "done", ok });
-  if (m.t === "canvas") p = makePainter(m.canvas.getContext("2d", { alpha: false }));
+  const m = e.data, done = (ok, info) => self.postMessage({ t: "done", ok, info });
+  if (m.t === "canvas") p = makePainter(m.canvas.getContext("2d", { alpha: false }), m.slots);
   else if (m.t === "size") p.size(m.w, m.h);
+  else if (m.t === "clearCache") p.clearCache();
   else if (m.t === "frame") p.frame(m.buf, done);
   else if (m.t === "video") p.video(m.f, done);
   else if (m.t === "peek") p.peek(m.x, m.y, m.w, m.h).then((bm) => self.postMessage({ t: "peek", id: m.id, bm }, [bm]), () => self.postMessage({ t: "peek", id: m.id }));
 };`;
-      const w = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
+      const workerUrl = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+      const w = new Worker(workerUrl);
+      URL.revokeObjectURL(workerUrl);
       const off = canvas.transferControlToOffscreen();
-      w.postMessage({ t: "canvas", canvas: off }, [off]);
+      w.postMessage({ t: "canvas", canvas: off, slots: cacheSlots }, [off]);
       w.onmessage = (e) => {
         const m = e.data;
-        if (m.t === "done") done(m.ok);
+        if (m.t === "done") done(m.ok, m.info);
         else if (m.t === "peek") { const r = waiting.get(m.id); waiting.delete(m.id); if (r) r(m.bm || null); }
       };
-      w.onerror = (e) => console.error("drawing worker", e.message);
+      w.onerror = (e) => { console.error("drawing worker", e.message); flushWaiting(); };
       worker = w;
     } catch (e) { console.warn("drawing on the page:", e); }
   }
-  if (!worker) local = makePainter(canvas.getContext("2d", { alpha: false }));
+  if (!worker) local = makePainter(canvas.getContext("2d", { alpha: false }), cacheSlots);
   return {
     inWorker: !!worker,
     // Tile memory slots to ask the server for (?cache=0 turns it off).
-    cacheSlots: typeof OffscreenCanvas === "function" && !/[?&]cache=0\b/.test(location.search) ? 1024 : 0,
+    cacheSlots,
     size(w, h) { if (worker) worker.postMessage({ t: "size", w, h }); else local.size(w, h); },
+    clearCache() { if (worker) worker.postMessage({ t: "clearCache" }); else local.clearCache(); },
     frame(buf) { if (worker) worker.postMessage({ t: "frame", buf }, [buf]); else local.frame(buf, done); },
     async video(f) {
       if (!worker) return local.video(f, done);
       try { worker.postMessage({ t: "video", f }, [f]); }
       catch {
         // Browsers that cannot hand a VideoFrame to a worker: send a bitmap of it.
-        const bm = await createImageBitmap(f); f.close();
-        worker.postMessage({ t: "video", f: bm }, [bm]);
+        try { const bm = await createImageBitmap(f); worker.postMessage({ t: "video", f: bm }, [bm]); }
+        finally { try { f.close(); } catch {} }
       }
     },
     // Resolves to an ImageBitmap of the w×h area at (x, y) (h defaults to w), or null.
@@ -894,6 +957,29 @@ function onText(m) {
   }
 }
 
+const cursorCache = new Map(); // serial -> { url, hx, hy }
+function applyCursor(url, hx, hy) {
+  canvas.style.cursor = `url(${url}) ${hx} ${hy}, default`;
+  $("rcur").src = url; touch.hot = [hx, hy]; touch.placeCursor();
+}
+function storeCursor(serial, hx, hy, pngBytes) {
+  const url = URL.createObjectURL(new Blob([pngBytes], { type: "image/png" }));
+  if (serial != null) {
+    const old = cursorCache.get(serial);
+    if (old) URL.revokeObjectURL(old.url);
+    cursorCache.set(serial, { url, hx, hy });
+    if (cursorCache.size > 64) {
+      const first = cursorCache.keys().next().value;
+      URL.revokeObjectURL(cursorCache.get(first).url);
+      cursorCache.delete(first);
+    }
+  } else {
+    if (storeCursor.lastUrl) URL.revokeObjectURL(storeCursor.lastUrl);
+    storeCursor.lastUrl = url;
+  }
+  applyCursor(url, hx, hy);
+}
+
 function onBinary(buf) {
   bytes += buf.byteLength;
   const dv = new DataView(buf), type = dv.getUint8(0);
@@ -901,18 +987,22 @@ function onBinary(buf) {
     paint.frame(buf);
   } else if (type === 2) {
     const hx = dv.getUint16(1, true), hy = dv.getUint16(3, true);
-    const reader = new FileReader();
-    reader.onload = () => {
-      canvas.style.cursor = `url(${reader.result}) ${hx} ${hy}, default`;
-      $("rcur").src = reader.result; touch.hot = [hx, hy]; touch.placeCursor();
-    };
-    reader.readAsDataURL(new Blob([new Uint8Array(buf, 5)], { type: "image/png" }));
+    storeCursor(null, hx, hy, new Uint8Array(buf, 5));
   } else if (type === 3) {
     video.configure(new Uint8Array(buf, 1));
   } else if (type === 4) {
     video.decode(dv.getUint8(1) === 1, new Uint8Array(buf, 2));
   } else if (type === 6) {
     audio.onPacket(new Uint8Array(buf, 1));
+  } else if (type === 7) {
+    paint.clearCache();
+  } else if (type === 8) {
+    const serial = dv.getUint32(1, true);
+    const c = cursorCache.get(serial);
+    if (c) applyCursor(c.url, c.hx, c.hy);
+  } else if (type === 9) {
+    const serial = dv.getUint32(1, true), hx = dv.getUint16(5, true), hy = dv.getUint16(7, true);
+    storeCursor(serial, hx, hy, new Uint8Array(buf, 9));
   }
 }
 
@@ -951,12 +1041,50 @@ const video = {
 
 // ---------- audio ----------
 const audio = {
-  on: false, actx: null, dec: null, codec: null, playAt: 0, ts: 0,
+  on: false, actx: null, dec: null, codec: null, playAt: 0, ts: 0, worklet: null, workletTried: false,
+  async ensureWorklet() {
+    if (this.worklet || this.workletTried || !this.actx?.audioWorklet) return;
+    this.workletTried = true;
+    try {
+      const code = `class Ring extends AudioWorkletProcessor {
+        constructor() {
+          super();
+          this.cap = 48000; // 1s ring buffer
+          this.l = new Float32Array(this.cap); this.r = new Float32Array(this.cap);
+          this.rd = 0; this.wr = 0; this.started = false;
+          this.port.onmessage = (e) => {
+            if (e.data === null) { this.rd = this.wr = 0; this.started = false; return; }
+            const [cl, cr] = e.data; const n = cl.length;
+            let avail = (this.wr - this.rd + this.cap) % this.cap;
+            if (avail + n >= this.cap - 128) this.rd = (this.wr - 2880 + this.cap) % this.cap; // ~60ms jitter target
+            for (let i = 0; i < n; i++) { const w = (this.wr + i) % this.cap; this.l[w] = cl[i]; this.r[w] = cr[i]; }
+            this.wr = (this.wr + n) % this.cap;
+            if (!this.started && ((this.wr - this.rd + this.cap) % this.cap) >= 2400) this.started = true;
+          };
+        }
+        process(_, outputs) {
+          const out = outputs[0]; if (!out || !out.length) return true;
+          const ol = out[0], or_ = out[1] || ol;
+          const avail = (this.wr - this.rd + this.cap) % this.cap;
+          if (!this.started || avail < ol.length) { ol.fill(0); if (or_ !== ol) or_.fill(0); if (avail === 0) this.started = false; return true; }
+          for (let i = 0; i < ol.length; i++) { const r = (this.rd + i) % this.cap; ol[i] = this.l[r]; if (or_ !== ol) or_[i] = this.r[r]; }
+          this.rd = (this.rd + ol.length) % this.cap;
+          return true;
+        }
+      }
+      registerProcessor("sm-ring", Ring);`;
+      const u = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+      try { await this.actx.audioWorklet.addModule(u); } finally { URL.revokeObjectURL(u); }
+      this.worklet = new AudioWorkletNode(this.actx, "sm-ring", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+      this.worklet.connect(this.actx.destination);
+    } catch { this.worklet = null; }
+  },
   async toggle() {
     if (this.on) { this.on = false; send({ t: "audio", on: false }); this.stopPlayback(); }
     else {
       this.actx = this.actx || new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
       await this.actx.resume();
+      await this.ensureWorklet();
       this.on = true; this.request();
     }
     $("b-audio").classList.toggle("on", this.on);
@@ -964,6 +1092,7 @@ const audio = {
     settings.audio = this.on; save();
   },
   async request() {
+    if (this.actx && this.actx.state === "suspended") this.actx.resume().catch(() => {});
     let opus = false;
     if ("AudioDecoder" in window) {
       opus = await AudioDecoder.isConfigSupported({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 })
@@ -974,19 +1103,21 @@ const audio = {
   onInfo(m) {
     if (m.error) { toast(`No sound: ${m.error}`, "bad"); this.on && this.toggle(); return; }
     this.codec = m.codec; this.playAt = 0; this.ts = 0;
+    if (this.worklet) this.worklet.port.postMessage(null);
     if (this.dec) try { this.dec.close(); } catch {}
     this.dec = null;
     if (m.codec === "opus") {
       this.dec = new AudioDecoder({
         output: (d) => {
           const ch = [];
-          for (let i = 0; i < d.numberOfChannels; i++) {
-            const a = new Float32Array(d.numberOfFrames);
-            d.copyTo(a, { planeIndex: i, format: "f32-planar" });
-            ch.push(a);
-          }
-          d.close();
-          this.play(ch);
+          try {
+            for (let i = 0; i < d.numberOfChannels; i++) {
+              const a = new Float32Array(d.numberOfFrames);
+              d.copyTo(a, { planeIndex: i, format: "f32-planar" });
+              ch.push(a);
+            }
+          } finally { d.close(); }
+          if (ch.length) this.play(ch);
         },
         error: (e) => console.error("audio decoder", e),
       });
@@ -1006,6 +1137,12 @@ const audio = {
     }
   },
   play(ch) {
+    if (this.worklet) {
+      const l = ch[0], r = ch[1] || ch[0];
+      const tr = l === r ? [l.buffer] : [l.buffer, r.buffer];
+      this.worklet.port.postMessage([l, r], tr);
+      return;
+    }
     const a = this.actx, n = ch[0].length;
     const buf = a.createBuffer(ch.length, n, 48000);
     ch.forEach((c, i) => buf.copyToChannel(c, i));
@@ -1016,7 +1153,13 @@ const audio = {
     src.start(this.playAt);
     this.playAt += n / 48000;
   },
-  stopPlayback() { this.playAt = 0; if (this.dec) try { this.dec.close(); } catch {} this.dec = null; },
+  stopPlayback() {
+    this.playAt = 0;
+    if (this.worklet) this.worklet.port.postMessage(null);
+    if (this.dec) try { this.dec.close(); } catch {}
+    this.dec = null;
+    if (this.actx && this.actx.state === "running") this.actx.suspend().catch(() => {});
+  },
 };
 $("b-audio").onclick = () => audio.toggle();
 
@@ -1178,7 +1321,7 @@ function showTab() {
   if (!mobileReady) return;   // the parts below are set up further down
   if (!$("panel").hidden && settings.tab === "files") files.load();
   if (!$("panel").hidden && settings.tab === "seedreel") seedreel.load(); else seedreel.unload();
-  if (!$("panel").hidden && settings.tab === "monitor") { drawCharts(); alerts.load(); }
+  if (!$("panel").hidden && settings.tab === "monitor") { if (lastStats) renderMonitorPanel(lastStats); drawCharts(); alerts.load(); }
   if (!$("panel").hidden && settings.tab === "spark") { spark.load(); if (!monitorIn.info) monitorIn.load(); }
   view_.update();
 }
@@ -1251,6 +1394,12 @@ for (const t of TILES) {
   const cv = el.querySelector("canvas");
   cv.addEventListener("pointermove", (e) => hover(t, cv, e));
   cv.addEventListener("pointerleave", () => { $("tip").hidden = true; t.hover = null; drawChart(t); });
+  // Time Machine link: clicking any hovered point on a Monitor graph jumps straight to that moment in Replay.
+  cv.addEventListener("click", () => {
+    const pts = hist.slice(-150);
+    const p = t.hover != null ? pts[t.hover] : null;
+    if (p?.time) replay.open(p.time);
+  });
 }
 
 function tileValue(t, m) {
@@ -1328,7 +1477,65 @@ function tempAlert(key, v, limit, msg) {
   else if (v < limit - 5) tempAlerted[key] = false;
 }
 
+let lastStats = null;
+let procSort = "cpu";
+$("th-cpu").onclick = () => { procSort = "cpu"; $("th-cpu").classList.add("on"); $("th-mem").classList.remove("on"); $("proc-sort-lbl").textContent = "CPU"; if (lastStats) renderMonitorPanel(lastStats); };
+$("th-mem").onclick = () => { procSort = "mem"; $("th-mem").classList.add("on"); $("th-cpu").classList.remove("on"); $("proc-sort-lbl").textContent = "Memory"; if (lastStats) renderMonitorPanel(lastStats); };
+
+function renderMonitorPanel(m) {
+  for (const t of TILES) $(`v-${t.id}`).innerHTML = tileValue(t, m);
+  const meter = (id, used, total, txt) => {
+    const pct = used != null && total ? 100 * used / total : null;
+    $(`m-${id}`).textContent = pct == null ? "–" : txt(pct);
+    const f = $(`f-${id}`); f.style.width = `${pct ?? 0}%`; f.className = "fill " + level(pct, 80, 92);
+  };
+  meter("mem", m.memUsed, m.memTotal, (p) => `${gib(m.memUsed)} of ${gib(m.memTotal)} GB · ${p.toFixed(0)}%`);
+  meter("disk", m.fsUsed, m.fsTotal, (p) => `${fmtBytes(m.fsUsed)} of ${fmtBytes(m.fsTotal)} · ${p.toFixed(0)}%`);
+  const up = m.uptime ? `${Math.floor(m.uptime / 86400)}d ${Math.floor(m.uptime % 86400 / 3600)}h ${Math.floor(m.uptime % 3600 / 60)}m` : "–";
+  $("info").innerHTML = `<span>Load <b>${m.load ?? "–"}</b></span><span>Cores <b>${m.ncpu}</b></span><span>Up <b>${up}</b></span>` +
+    (m.gpuClock != null ? `<span>GPU clock <b>${m.gpuClock} MHz</b></span>` : "");
+  const tb = $("procs"); tb.innerHTML = "";
+  const procs = (m.procs || []).slice().sort((a, b) => procSort === "mem" ? (b.rss - a.rss || b.cpu - a.cpu) : (b.cpu - a.cpu || b.rss - a.rss));
+  for (const p of procs) {
+    const tr = document.createElement("tr");
+    const nameTd = document.createElement("td");
+    nameTd.className = p.label ? "name sr" : "name";
+    nameTd.textContent = p.label || p.name;
+    if (p.label) nameTd.title = `${p.name}, part of a Seedreel job`;
+    if (p.gpuMem) {
+      const b = document.createElement("span"); b.className = "gpubadge"; b.textContent = `GPU ${fmtBytes(p.gpuMem)}`;
+      nameTd.append(b);
+    }
+    tr.append(nameTd);
+    for (const v of [p.pid, `${p.cpu.toFixed(1)}%`, fmtBytes(p.rss)]) {
+      const td = document.createElement("td"); td.className = "n"; td.textContent = v; tr.append(td);
+    }
+    const td = document.createElement("td"); td.style.whiteSpace = "nowrap";
+    const bell = document.createElement("button");
+    const on = alerts.watching(p.pid);
+    bell.className = "bell" + (on ? " on" : ""); bell.textContent = "🔔";
+    bell.title = on ? "Watching: tap to stop" : "Tell my phone when this process ends";
+    bell.onclick = () => alerts.toggleWatch(p.pid, p.label ? `${p.name} (${p.label})` : p.name);
+    td.append(bell);
+    if (!p.protected && p.start) {
+      const stop = document.createElement("button");
+      stop.className = "stopbtn"; stop.textContent = "✕"; stop.title = `Stop ${p.name} (PID ${p.pid})`;
+      stop.onclick = async () => {
+        if (!confirm(`Stop ${p.label || p.name} (PID ${p.pid})?`)) return;
+        const r = await api("/api/procs/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pid: p.pid, start: p.start }) }).catch(() => null);
+        if (r && r.ok) toast(`Stopping ${p.name} (PID ${p.pid})…`, "good");
+        else toast(r ? await r.text() : "Could not stop process", "bad");
+      };
+      td.append(stop);
+    }
+    tr.append(td);
+    tb.append(tr);
+  }
+  drawCharts();
+}
+
 function onStats(m) {
+  lastStats = m;
   const memPct = m.memUsed != null ? 100 * m.memUsed / m.memTotal : null;
   const set = (id, txt, lvl, tip) => {
     $(`s-${id}`).textContent = txt;
@@ -1348,34 +1555,7 @@ function onStats(m) {
   hist.push(slim);
   if (hist.length > 300) hist.splice(0, hist.length - 300);
 
-  for (const t of TILES) $(`v-${t.id}`).innerHTML = tileValue(t, m);
-  const meter = (id, used, total, txt) => {
-    const pct = used != null && total ? 100 * used / total : null;
-    $(`m-${id}`).textContent = pct == null ? "–" : txt(pct);
-    const f = $(`f-${id}`); f.style.width = `${pct ?? 0}%`; f.className = "fill " + level(pct, 80, 92);
-  };
-  meter("mem", m.memUsed, m.memTotal, (p) => `${gib(m.memUsed)} of ${gib(m.memTotal)} GB · ${p.toFixed(0)}%`);
-  meter("disk", m.fsUsed, m.fsTotal, (p) => `${fmtBytes(m.fsUsed)} of ${fmtBytes(m.fsTotal)} · ${p.toFixed(0)}%`);
-  const up = m.uptime ? `${Math.floor(m.uptime / 86400)}d ${Math.floor(m.uptime % 86400 / 3600)}h ${Math.floor(m.uptime % 3600 / 60)}m` : "–";
-  $("info").innerHTML = `<span>Load <b>${m.load ?? "–"}</b></span><span>Cores <b>${m.ncpu}</b></span><span>Up <b>${up}</b></span>` +
-    (m.gpuClock != null ? `<span>GPU clock <b>${m.gpuClock} MHz</b></span>` : "");
-  const tb = $("procs"); tb.innerHTML = "";
-  for (const p of m.procs || []) {
-    const tr = document.createElement("tr");
-    // A Seedreel job's node, Chromium or ffmpeg: "🎬 Seedreel: render <target>" (the server says whose it is).
-    for (const [v, cls] of [[p.label || p.name, p.label ? "name sr" : "name"], [p.pid, "n"], [`${p.cpu.toFixed(1)}%`, "n"], [fmtBytes(p.rss), "n"]]) {
-      const td = document.createElement("td"); td.className = cls; td.textContent = v; tr.append(td);
-      if (p.label && cls !== "n") td.title = `${p.name}, part of a Seedreel job`;
-    }
-    const td = document.createElement("td"), bell = document.createElement("button");
-    const on = alerts.watching(p.pid);
-    bell.className = "bell" + (on ? " on" : ""); bell.textContent = "🔔";
-    bell.title = on ? "Watching: tap to stop" : "Tell my phone when this process ends";
-    bell.onclick = () => alerts.toggleWatch(p.pid, p.label ? `${p.name} (${p.label})` : p.name);
-    td.append(bell); tr.append(td);
-    tb.append(tr);
-  }
-  drawCharts();
+  if (!$("panel").hidden && settings.tab === "monitor") renderMonitorPanel(m);
 }
 
 // ---------- Seedreel: the engine's own page (npx seedreel serve), through /seedreel/ ----------
@@ -1419,8 +1599,19 @@ const files = {
       const tr = document.createElement("tr");
       const a = document.createElement("a");
       a.textContent = f.name; a.title = `Download ${f.name}`;
-      a.href = `/api/files/download?name=${encodeURIComponent(f.name)}&token=${encodeURIComponent(token)}`;
-      if (EMBED) a.onclick = (e) => { e.preventDefault(); bridge.download(f.name); };
+      a.href = "#download";
+      a.onclick = async (e) => {
+        e.preventDefault();
+        if (EMBED) return bridge.download(f.name);
+        // Mint a 60s single-use download ticket so the device key never sits in URLs/history.
+        const tr = await api("/api/ticket", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "download", name: f.name }) }).catch(() => null);
+        if (!tr || !tr.ok) return toast("Download failed", "bad");
+        const { ticket } = await tr.json();
+        const dl = document.createElement("a");
+        dl.href = `/api/files/download?ticket=${encodeURIComponent(ticket)}`;
+        dl.download = f.name;
+        dl.click();
+      };
       const td = document.createElement("td"); td.className = "name"; td.append(a);
       const size = document.createElement("td"); size.className = "n"; size.textContent = fmtBytes(f.size);
       const when = document.createElement("td"); when.className = "n"; when.textContent = ago(f.mtime);
@@ -1941,9 +2132,9 @@ function parseCombo(str) {
 }
 const pressCombo = (codes) => { codes.forEach((c) => send({ t: "k", c, d: true })); [...codes].reverse().forEach((c) => send({ t: "k", c, d: false })); };
 const shortcuts = {
-  list: JSON.parse(localStorage.getItem("sm-shortcuts") || "null") || DEFAULT_SHORTCUTS,
+  list: lsJSON("sm-shortcuts", null) || DEFAULT_SHORTCUTS,
   editing: false,
-  save() { localStorage.setItem("sm-shortcuts", JSON.stringify(shortcuts.list)); },
+  save() { lsSet("sm-shortcuts", JSON.stringify(shortcuts.list)); },
   run(s) {
     if (!control) return toast("View only: take control first.", "warn");
     if (s.text != null) send({ t: "txt", s: s.text });
@@ -2190,14 +2381,14 @@ var viewMem = {
   pending: null, timer: null,
   key: () => `sm-view${PHONE_SCREEN ? "-phone" : ""}`,
   restore(w, h) {
-    const v = JSON.parse(localStorage.getItem(viewMem.key()) || "null");
+    const v = lsJSON(viewMem.key(), null);
     if (!v || v.w !== w || v.h !== h || !(v.z > 1) || !settings.fit || touch.zoom > 1) return;
     touch.zoom = Math.min(6, v.z); viewMem.pending = v;
   },
   remember(cw, ch) {
     if (viewMem.pending || !W) return;
     clearTimeout(viewMem.timer);
-    viewMem.timer = setTimeout(() => localStorage.setItem(viewMem.key(),
+    viewMem.timer = setTimeout(() => lsSet(viewMem.key(),
       JSON.stringify({ w: W, h: H, z: touch.zoom, fx: touch.panX / cw, fy: touch.panY / ch })), 400);
   },
 };
@@ -2300,6 +2491,7 @@ const spark = {
       $("sp-docstate").className = "pill " + (doc.crashed ? "warn" : doc.helper ? "on" : "");
       $("sp-docauto").checked = s.doctor;
       $("sp-shell").checked = s.shell !== false;
+      $("sp-monauto").checked = !!s.autoStandbyMonitor;
       $("sp-docauto").disabled = !doc.helper;
       $("sp-docfix").disabled = !doc.helper;
       if (!doc.helper) $("sp-docnote").textContent = "One-time setup: run ./doctor.sh on in the spark-monitor folder on the Spark (it asks for your password once). Then a crashed or stuck desktop can be restarted from here, from an alert, or by itself.";
@@ -2327,7 +2519,35 @@ $("sp-watch").onclick = () => regionSel.start();
 $("sp-replay").onclick = () => replay.open();
 $("sp-phoneopen").onclick = () => { location.href = "/phone/"; };
 $("sp-docauto").onchange = (e) => spark.put({ doctor: e.target.checked });
+$("sp-monauto").onchange = (e) => spark.put({ autoStandbyMonitor: e.target.checked });
 $("sp-docfix").onclick = () => doctor.restart(true);
+
+// ---------- live stream diagnostics popover ----------
+{
+  let pop = null, popTimer = null;
+  const closeDiag = () => { clearInterval(popTimer); pop?.remove(); pop = null; };
+  const fill = () => {
+    if (!pop) return;
+    const total = streamDiag.loads + streamDiag.png + streamDiag.jpeg + streamDiag.fills;
+    const hitPct = total ? Math.round(100 * streamDiag.loads / total) : 0;
+    const net = saver.relay ? `Tailscale relay (${saver.relay})` : "Direct / local";
+    pop.innerHTML = `<div style="display:flex;justify-content:space-between;margin-bottom:4px"><b>Stream diagnostics</b><button class="tb" id="diag-x">✕</button></div>
+      <div style="color:var(--dim)">Renderer: <b>${paint.inWorker ? "Web Worker (Offscreen)" : "Page thread"}</b></div>
+      <div style="color:var(--dim)">Network: <b>${net}</b> · RTT <b>${rtt == null ? "–" : Math.round(rtt) + " ms"}</b></div>
+      <div style="color:var(--dim)">Decode avg: <b>${streamDiag.decodeN ? streamDiag.decodeMs.toFixed(1) + " ms" : "–"}</b></div>
+      <div style="color:var(--dim)">Tile cache hits: <b>${streamDiag.loads}</b> (${hitPct}%) · saved <b>${streamDiag.saves}</b></div>
+      <div style="color:var(--dim)">Blits: <b>${streamDiag.copies}</b> · Solid fills: <b>${streamDiag.fills}</b></div>
+      <div style="color:var(--dim)">PNG: <b>${streamDiag.png}</b> · JPEG: <b>${streamDiag.jpeg}</b> · H.264: <b>${streamDiag.video}</b></div>`;
+    $("diag-x").onclick = closeDiag;
+  };
+  $("stream-stats").onclick = (e) => {
+    e.stopPropagation();
+    if (pop) return closeDiag();
+    pop = el("div"); pop.id = "diag-pop"; document.body.append(pop);
+    fill(); popTimer = setInterval(fill, 1000);
+  };
+  document.addEventListener("pointerdown", (e) => { if (pop && !pop.contains(e.target) && !e.target.closest("#stream-stats")) closeDiag(); });
+}
 
 // ---------- monitor input (DDC/CI) ----------
 const monitorIn = {
@@ -2359,6 +2579,28 @@ const monitorIn = {
       show.disabled = now; row.append(show);
       it.append(who, row); box.append(it);
     }
+    if (info.brightness != null) {
+      const it = el("div", "it"), who = el("div", "who", `Brightness: ${info.brightness}%`);
+      const rng = el("input"); rng.type = "range"; rng.min = 0; rng.max = 100; rng.value = info.brightness; rng.style.width = "130px";
+      rng.onchange = async () => {
+        const val = Number(rng.value);
+        const r = await api("/api/monitor/brightness", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ brightness: val }) }).catch(() => null);
+        if (r && r.ok) { info.brightness = val; who.textContent = `Brightness: ${val}%`; }
+        else toast(r ? await r.text() : "Could not change brightness", "bad");
+      };
+      it.append(who, rng); box.append(it);
+    }
+    const pwr = el("div", "it"), pw = el("div", "who", "Display power"), prow = el("div", "btnrow");
+    prow.append(
+      btn("Sleep", () => monitorIn.power(false)),
+      btn("Wake", () => monitorIn.power(true)),
+    );
+    pwr.append(pw, prow); box.append(pwr);
+  },
+  async power(on) {
+    const r = await api("/api/monitor/power", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ on }) }).catch(() => null);
+    if (r && r.ok) toast(on ? "Monitor woken up." : "Monitor put to sleep.");
+    else toast(r ? await r.text() : "Monitor did not answer", "bad");
   },
   async show(i) {
     const r = await api("/api/monitor", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: i.code }) }).catch(() => null);
@@ -2377,21 +2619,59 @@ const monitorIn = {
 $("sp-monre").onclick = () => monitorIn.load(true);
 $("i-monitor").onclick = () => { openPanel("spark"); if ($("panel").hidden) openPanel("spark"); setTimeout(() => $("sp-monsect").scrollIntoView({ block: "start", behavior: "smooth" }), 100); };
 
-// ---------- clipboard history: recent copies on either side (kept in the Spark's memory only) ----------
+// ---------- clipboard history: recent copies, pins, pause, and PNG image sync ----------
 const clipHist = {
+  async sendImageBlob(blob) {
+    const r = await api("/api/clipboard/image", { method: "POST", headers: { "Content-Type": "image/png" }, body: blob }).catch(() => null);
+    if (r && r.ok) { toast("Image sent to the Spark's clipboard (paste with Ctrl+V).", "good"); bridge.haptic("success"); }
+    else toast(r ? await r.text() : "Could not send image", "bad");
+  },
   async open() {
     closeMenus();
     const r = await api("/api/clipboard").catch(() => null);
-    const list = r && r.ok ? (await r.json()).list : null;
-    if (!list) return toast(r ? await r.text() : "The Spark did not answer", "bad");
+    const j = r && r.ok ? await r.json() : null;
+    if (!j || !j.list) return toast(r ? await r.text() : "The Spark did not answer", "bad");
+    const list = j.list, paused = j.pausedSecs || 0;
     const d = el("div", "dlg clips"), c = el("div");
-    c.append(el("h3", "", "Clipboard history"));
+    const head = el("div", "btnrow"); head.style.justifyContent = "space-between"; head.style.alignItems = "center";
+    head.append(el("h3", "", "Clipboard history"));
+    head.append(btn(paused ? `Paused (${Math.ceil(paused / 60)}m)` : "Pause 5m", async () => {
+      await api("/api/clipboard/pause", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ seconds: paused ? 0 : 300 }) }).catch(() => {});
+      d.remove(); clipHist.open();
+    }));
+    c.append(head);
+    const imgRow = el("div", "btnrow");
+    imgRow.append(btn("Copy image from Spark", async () => {
+      const ir = await api("/api/clipboard/image").catch(() => null);
+      if (!ir || !ir.ok) return toast("No PNG image on the Spark's clipboard.", "warn");
+      const blob = await ir.blob();
+      try {
+        if (window.ClipboardItem && navigator.clipboard?.write) { await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]); toast("Copied image from the Spark.", "good"); }
+        else { download(blob, "spark-clipboard.png"); toast("Saved clipboard image.", "good"); }
+      } catch { download(blob, "spark-clipboard.png"); toast("Saved clipboard image.", "good"); }
+    }));
+    if (navigator.clipboard?.read) {
+      imgRow.append(btn("Send image to Spark", async () => {
+        try {
+          const items = await navigator.clipboard.read();
+          for (const it of items) {
+            if (it.types.includes("image/png")) { await clipHist.sendImageBlob(await it.getType("image/png")); return; }
+          }
+          toast("No PNG image on this device's clipboard.", "warn");
+        } catch { toast("Browser did not allow reading clipboard image.", "warn"); }
+      }));
+    }
+    c.append(imgRow);
     if (!list.length) c.append(el("div", "note", "Nothing copied yet. Copies on the Spark and from your devices show up here (kept in the Spark's memory only, never on disk)."));
     for (const item of list) {
       const it = el("div", "it");
       it.append(el("pre", "", item.text));
-      const who = el("small", "", `${item.from} · ${ago2(item.at)}`); who.style.color = "var(--dim)";
+      const who = el("small", "", `${item.pinned ? "📌 " : ""}${item.from} · ${ago2(item.at)}`); who.style.color = "var(--dim)";
       const row = el("div", "btnrow");
+      row.append(btn(item.pinned ? "Unpin" : "Pin", async () => {
+        await api("/api/clipboard/pin", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ at: item.at }) }).catch(() => {});
+        d.remove(); clipHist.open();
+      }));
       row.append(btn("Copy here", async () => {
         try { await navigator.clipboard.writeText(item.text); toast("Copied to this device.", "good"); }
         catch { toast("This browser did not allow copying.", "bad"); }
@@ -2412,7 +2692,7 @@ const clipHist = {
 };
 $("i-clips").onclick = () => clipHist.open();
 
-// ---------- command search: every action by name (Shift twice, or the 🔍 button) ----------
+// ---------- universal command search: actions, windows, clipboard, Seedreel, Replay bookmarks (Shift Shift) ----------
 const cmdk = {
   // [title, hint, run, hidden?] — built when opened, so it matches what's possible now.
   list() {
@@ -2435,6 +2715,8 @@ const cmdk = {
       ["Tell me when this finishes…", "watch an area", click("i-watch")],
       ["Replay", "what happened", click("i-replay")],
       ["Monitor input", "hand the monitor to another computer", click("i-monitor")],
+      ["Monitor: sleep physical display", "DDC/CI standby", () => monitorIn.power(false)],
+      ["Monitor: wake physical display", "DDC/CI wake", () => monitorIn.power(true)],
       ["Follow a window", "frame one window and keep it framed", () => follow.pick()],
       ["Pop out the screen", "picture-in-picture, stays on top", () => pip.open(), !pip.can()],
       ["Pop out an area…", "picture-in-picture of a part", () => pip.pickArea(), !pip.can()],
@@ -2462,7 +2744,7 @@ const cmdk = {
     if (!monitorIn.info && !monitorIn.err) monitorIn.load();   // its inputs show up next time
     const all = cmdk.list();
     const d = el("div", "dlg cmdk"), c = el("div"), input = el("input"), res = el("div", "res");
-    input.placeholder = "Search commands: sound, lock, phone mode, monitor…";
+    input.placeholder = "Search commands, windows, clipboard, events…";
     c.append(input, res); d.append(c); document.body.append(d);
     let shown = [], sel = 0;
     const close = () => { d.remove(); canvas.focus(); };
@@ -2484,6 +2766,28 @@ const cmdk = {
       if (!shown.length) res.append(el("div", "note", "Nothing matches."));
       res.children[sel]?.scrollIntoView?.({ block: "nearest" });
     };
+    // Live-index open windows, clipboard history, Seedreel jobs, and Replay bookmarks asynchronously.
+    Promise.all([
+      api("/api/windows").then((r) => r.ok ? r.json() : null).catch(() => null),
+      api("/api/clipboard").then((r) => r.ok ? r.json() : null).catch(() => null),
+      api("/api/events").then((r) => r.ok ? r.json() : null).catch(() => null),
+    ]).then(([wins, clips, evs]) => {
+      if (!d.isConnected) return;
+      for (const w of (wins?.list || []).slice(0, 15)) {
+        all.push([`Window: ${w.title}`, "follow", () => follow.start(w)]);
+      }
+      for (const it of (clips?.list || []).slice(0, 8)) {
+        const preview = it.text.replace(/\s+/g, " ").slice(0, 48);
+        all.push([`Clipboard: ${preview}`, it.from, () => { if (!control) send({ t: "take" }); clipboard.lastSent = it.text; send({ t: "clip", text: it.text }); toast("On the Spark's clipboard.", "good"); }]);
+      }
+      for (const j of evs?.seedreel || []) {
+        all.push([`Seedreel: ${j.label}`, `job ${j.id}`, () => openPanel("seedreel")]);
+      }
+      for (const ev of (evs?.events || []).slice(-10).reverse()) {
+        all.push([`Replay: ${ev.title}`, new Date(ev.at).toLocaleTimeString(), () => replay.open(ev.at)]);
+      }
+      render();
+    });
     input.oninput = () => { sel = 0; render(); };
     input.onkeydown = (e) => {
       e.stopPropagation();
@@ -2570,22 +2874,27 @@ const regionSel = {
     };
     document.body.append(ov);
   },
-  ask(x, y, w, h) {
+  ask(x, y, w, h, anchor = null) {
     const d = el("div", "dlg"), c = el("div");
     c.innerHTML = `<h3>Tell me when…</h3>
       <label>It <select id="rw-mode"><option value="still">stops changing (it may be done)</option><option value="change">changes (something new appears)</option></select></label>
       <label id="rw-min-l">for <select id="rw-min"><option>1</option><option selected>2</option><option>5</option><option>10</option><option>30</option></select> minutes</label>
       <label>Name it <input id="rw-label" placeholder="e.g. Training run" maxlength="60"></label>
-      <div class="note">Checked every 5 seconds. Your phone gets the alert, then the watch ends.</div>
+      <label style="display:flex;justify-content:space-between;align-items:center">Keep watching after alert <input type="checkbox" id="rw-repeat" style="width:auto"></label>
+      <label id="rw-pip-l" style="display:flex;justify-content:space-between;align-items:center"${pip.can() ? "" : " hidden"}>Also pop out this area <input type="checkbox" id="rw-pip" style="width:auto"></label>
+      <div class="note">Checked every 5 seconds. Your phone gets the alert with a snapshot of the area.</div>
       <div class="btnrow" style="justify-content:flex-end"></div>`;
     d.append(c); document.body.append(d);
     const go = async () => {
-      const body = { x, y, w, h, mode: $("rw-mode").value, minutes: Number($("rw-min").value), label: $("rw-label").value.trim() };
+      const body = { x, y, w, h, mode: $("rw-mode").value, minutes: Number($("rw-min").value), label: $("rw-label").value.trim(), repeat: $("rw-repeat").checked };
+      if (anchor) { body.winId = anchor.id; body.winDx = x - anchor.x; body.winDy = y - anchor.y; }
+      const wantPip = $("rw-pip")?.checked;
       const r = await api("/api/watch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => null);
       d.remove();
       if (!r || !r.ok) return toast(r ? await r.text() : "Not saved", "bad");
       toast(body.mode === "still" ? "Watching: your phone is told when it settles." : "Watching: your phone is told when it changes.", "good");
       bridge.haptic("success");
+      if (wantPip && pip.can()) pip.open({ x, y, w, h });
     };
     $("rw-mode").onchange = () => { $("rw-min-l").hidden = $("rw-mode").value !== "still"; };
     c.querySelector(".btnrow").append(btn("Cancel", () => d.remove()), btn("Watch", go));
@@ -2594,42 +2903,148 @@ const regionSel = {
 };
 $("i-watch").onclick = () => regionSel.start();
 
-// ---------- replay: what the screen showed while nobody was looking ----------
+// ---------- replay Time Machine: heatmap, aligned stats HUD, pinned events, bounded LRU cache ----------
 const replay = {
-  frames: [], i: 0, timer: null, ov: null,
-  async open() {
+  frames: [], deltas: [], events: [], stats: [], i: 0, timer: null, ov: null, speed: 1,
+  cache: new Map(), // ts -> objectUrl (bounded LRU, revoked on evict/close)
+  abort: null,
+  async fetchUrl(t) {
+    if (replay.cache.has(t)) {
+      const u = replay.cache.get(t);
+      replay.cache.delete(t); replay.cache.set(t, u); // touch LRU
+      return u;
+    }
+    if (replay.abort) replay.abort.abort();
+    const ac = new AbortController(); replay.abort = ac;
+    const r = await api(`/api/replay/${t}`, { signal: ac.signal }).catch(() => null);
+    if (!r || !r.ok) return null;
+    const u = URL.createObjectURL(await r.blob());
+    replay.cache.set(t, u);
+    while (replay.cache.size > 16) {
+      const oldest = replay.cache.keys().next().value;
+      URL.revokeObjectURL(replay.cache.get(oldest));
+      replay.cache.delete(oldest);
+    }
+    return u;
+  },
+  clearCache() {
+    if (replay.abort) { replay.abort.abort(); replay.abort = null; }
+    for (const u of replay.cache.values()) URL.revokeObjectURL(u);
+    replay.cache.clear();
+  },
+  async open(targetTs = null) {
     closeMenus();
+    if (replay.ov) replay.close();
     const r = await api("/api/replay").catch(() => null);
     const j = r && r.ok ? await r.json() : null;
     if (!j || !j.frames.length) return toast("Nothing recorded yet. The replay keeps a picture every 10 s when the screen changes (Spark tab).", "warn", null, 7000);
     replay.frames = j.frames;
+    replay.deltas = j.deltas || [];
+    replay.events = j.events || [];
+    replay.stats = j.stats || [];
+    replay.speed = 1;
     const ov = el("div"); ov.id = "replay"; replay.ov = ov;
-    const img = el("img"), bar = el("div", "ctrl"), range = el("input"), when = el("span", "when");
+    const hud = el("div", "hud");
+    const img = el("img"), heat = el("canvas", "heat"), bar = el("div", "ctrl"), range = el("input"), when = el("span", "when");
     range.type = "range"; range.min = 0; range.max = j.frames.length - 1;
     const play = btn("▶", () => replay.play());
-    bar.append(btn("✕", () => replay.close()), play, range, when,
-      btn("Save", () => { const a = el("a"); a.href = img.src; a.download = `spark-replay-${replay.frames[replay.i]}.jpg`; a.click(); }));
-    ov.append(img, bar); document.body.append(ov);
-    replay.img = img; replay.range = range; replay.when = when; replay.playBtn = play;
+    const spd = btn("1×", () => {
+      replay.speed = replay.speed === 1 ? 2 : replay.speed === 2 ? 4 : 1;
+      spd.textContent = `${replay.speed}×`;
+      if (replay.timer) { replay.play(); replay.play(); }
+    });
+    bar.append(btn("✕", () => replay.close()), play, spd, range, when,
+      btn("Save", async () => {
+        const t = replay.frames[replay.i];
+        const u = await replay.fetchUrl(t);
+        if (!u) return;
+        const a = el("a"); a.href = u; a.download = `spark-replay-${t}.jpg`; a.click();
+      }));
+    ov.append(hud, img, heat, bar); document.body.append(ov);
+    replay.hud = hud; replay.img = img; replay.heat = heat; replay.range = range; replay.when = when; replay.playBtn = play;
     range.oninput = () => replay.show(Number(range.value));
-    replay.show(j.frames.length - 1);
+    heat.onclick = (e) => {
+      const rect = heat.getBoundingClientRect();
+      const idx = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * (replay.frames.length - 1));
+      replay.show(idx);
+    };
+    let startIdx = j.frames.length - 1;
+    if (targetTs != null) {
+      let best = 0, bestD = Infinity;
+      j.frames.forEach((ft, idx) => { const d = Math.abs(ft - targetTs); if (d < bestD) { bestD = d; best = idx; } });
+      startIdx = best;
+    }
+    replay.drawHeat();
+    replay.show(startIdx);
   },
-  show(i) {
+  drawHeat() {
+    const cv = replay.heat; if (!cv) return;
+    const dpr = devicePixelRatio || 1, w = Math.max(300, cv.clientWidth || innerWidth), h = 22;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, w, h);
+    const n = replay.frames.length;
+    if (!n) return;
+    const bw = Math.max(1, w / n);
+    for (let i = 0; i < n; i++) {
+      const d = replay.deltas[i] || 10;
+      const bh = Math.max(2, (d / 100) * (h - 4));
+      g.fillStyle = d > 60 ? "rgba(251,179,21,.75)" : "rgba(51,140,237,.55)";
+      g.fillRect((i / Math.max(1, n - 1)) * (w - bw), h - bh, bw, bh);
+    }
+    // EventBus bookmarks (OOM red, crash orange, watch green, GPU yellow).
+    const t0 = replay.frames[0], span = Math.max(1, replay.frames[n - 1] - t0);
+    for (const ev of replay.events) {
+      if (ev.at < t0 - 15000 || ev.at > replay.frames[n - 1] + 15000) continue;
+      const x = Math.max(2, Math.min(w - 2, ((ev.at - t0) / span) * w));
+      g.fillStyle = ev.kind === "oom" ? "#dc3c3d" : ev.kind === "crash" ? "#f18a59" : ev.kind === "watch" ? "#0aac23" : "#fbb315";
+      g.fillRect(x - 1.5, 0, 3, h);
+    }
+  },
+  updateHud(t) {
+    if (!replay.hud) return;
+    replay.hud.innerHTML = "";
+    // Find nearest Time Machine coarse stats sample within 30s.
+    let near = null, best = 30000;
+    for (const s of replay.stats) { const d = Math.abs(s.at - t); if (d < best) { best = d; near = s; } }
+    if (near) {
+      const parts = [];
+      if (near.cpu != null) parts.push(`CPU <b>${Math.round(near.cpu)}%</b>`);
+      if (near.memPct != null) parts.push(`RAM <b>${Math.round(near.memPct)}%</b>`);
+      if (near.gpu != null) parts.push(`GPU <b>${Math.round(near.gpu)}%</b>`);
+      if (near.gpuTemp != null) parts.push(`GPU <b>${Math.round(near.gpuTemp)}°C</b>`);
+      else if (near.cpuTemp != null) parts.push(`CPU <b>${Math.round(near.cpuTemp)}°C</b>`);
+      if (parts.length) { const sp = el("span"); sp.innerHTML = parts.join(" · "); replay.hud.append(sp); }
+    } else {
+      replay.hud.append(el("span", "", "Time Machine"));
+    }
+    const pinned = replay.events.slice(-4).reverse();
+    for (const ev of pinned) {
+      const tag = el("span", "ev", `⚑ ${ev.title}`);
+      tag.onclick = () => {
+        let bestI = 0, bestD = Infinity;
+        replay.frames.forEach((ft, idx) => { const d = Math.abs(ft - ev.at); if (d < bestD) { bestD = d; bestI = idx; } });
+        replay.show(bestI);
+      };
+      replay.hud.append(tag);
+    }
+  },
+  async show(i) {
     replay.i = Math.max(0, Math.min(replay.frames.length - 1, i));
     const t = replay.frames[replay.i], d = new Date(t);
-    replay.img.src = `/api/replay/${t}?token=${encodeURIComponent(token)}`;
     replay.range.value = replay.i;
     replay.when.textContent = (d.toDateString() === new Date().toDateString() ? "" : d.toLocaleDateString() + " ") + d.toLocaleTimeString();
-    // Load the next few ahead, so playing is smooth.
-    for (let k = 1; k <= 3; k++) { const n = replay.frames[replay.i + k]; if (n) new Image().src = `/api/replay/${n}?token=${encodeURIComponent(token)}`; }
+    replay.updateHud(t);
+    const u = await replay.fetchUrl(t);
+    if (u && replay.ov && replay.frames[replay.i] === t) replay.img.src = u;
   },
   play() {
     if (replay.timer) { clearInterval(replay.timer); replay.timer = null; replay.playBtn.textContent = "▶"; return; }
     if (replay.i >= replay.frames.length - 1) replay.show(0);
     replay.playBtn.textContent = "❚❚";
-    replay.timer = setInterval(() => { if (replay.i >= replay.frames.length - 1) replay.play(); else replay.show(replay.i + 1); }, 180);
+    replay.timer = setInterval(() => { if (replay.i >= replay.frames.length - 1) replay.play(); else replay.show(replay.i + 1); }, Math.round(180 / replay.speed));
   },
-  close() { if (replay.timer) replay.play(); replay.ov?.remove(); replay.ov = null; },
+  close() { if (replay.timer) replay.play(); replay.clearCache(); replay.ov?.remove(); replay.ov = null; },
 };
 $("i-replay").onclick = () => replay.open();
 document.addEventListener("keydown", (e) => {
@@ -2682,6 +3097,19 @@ if (PHONE_SCREEN) {
   for (const id of ["phone", "res"]) $(id).closest(".row").hidden = true;
   for (const id of ["phone-note", "res-note", "phone-auto-row", "i-shot"]) $(id).hidden = true;
   $("b-apps").onclick = (e) => { e.stopPropagation(); toggleMenu("m-apps", $("b-apps")); if (!$("m-apps").hidden) send({ t: "wins" }); };
+  // Lightweight bridge to the main Spark: stay aware of main-desktop crashes/locks while visible.
+  let lastCrash = false;
+  setInterval(async () => {
+    if (document.hidden || !token) return;
+    const r = await api("/api/phone-status").catch(() => null);
+    if (!r || !r.ok) return;
+    const s = await r.json().catch(() => null);
+    if (!s) return;
+    if (s.crashed && !lastCrash) {
+      lastCrash = true;
+      toast("Main Spark desktop crashed (open main screen or rescue shell to fix).", "bad", { label: "Main screen", run: () => { location.href = "/"; } }, 10000);
+    } else if (!s.crashed) lastCrash = false;
+  }, 15000);
 }
 $("i-phone-screen").onclick = () => { location.href = "/phone/"; };
 $("i-main-screen").onclick = () => { location.href = "/"; };
@@ -2779,7 +3207,7 @@ const clipMod = (e) => e.ctrlKey || (isMac && settings.cmdCtrl && e.metaKey);
 // Key events go through a queue so a paste can wait for the clipboard to reach the Spark first.
 let keyQueue = Promise.resolve();
 const queueKey = (fn) => { keyQueue = keyQueue.then(fn, fn); };
-let pasteWaiter = null;
+let pasteWaiter = null, pasteTimer = null;
 
 document.addEventListener("keydown", (e) => {
   if (!inRemote(e) || !control) return;
@@ -2788,15 +3216,17 @@ document.addEventListener("keydown", (e) => {
   if (e.repeat) { e.preventDefault(); return; } // the remote X server does its own key repeat
   if (c === 47 && clipMod(e) && !e.shiftKey && !e.altKey) {
     // Paste: let the browser fire its paste event (no permission prompt), send
-    // the text, then the keys.
+    // the text (or upload PNG image), then inject the keys.
     let done;
     const got = new Promise((res) => { done = res; });
     pasteWaiter = done;
-    setTimeout(() => done(null), 400);
+    clearTimeout(pasteTimer);
+    pasteTimer = setTimeout(() => { if (pasteWaiter === done) { pasteWaiter = null; done(null); } }, 400);
     const mac = isMac && e.metaKey;
     queueKey(async () => {
       const text = await got;
-      pasteWaiter = null;
+      clearTimeout(pasteTimer);
+      if (pasteWaiter === done) pasteWaiter = null;
       if (text != null && text !== clipboard.lastSent) { clipboard.lastSent = text; send({ t: "clip", text }); }
       send({ t: "k", c, d: true });
       if (mac) send({ t: "k", c, d: false }); // no keyup comes while Cmd is held
@@ -2825,7 +3255,25 @@ document.addEventListener("keyup", (e) => {
 document.addEventListener("paste", (e) => {
   if (!pasteWaiter) return;
   e.preventDefault();
-  pasteWaiter(e.clipboardData ? e.clipboardData.getData("text/plain") : null);
+  const finish = pasteWaiter;
+  pasteWaiter = null;
+  clearTimeout(pasteTimer);
+  const cd = e.clipboardData;
+  if (cd) {
+    const imgItem = [...(cd.items || [])].find((it) => it.type === "image/png");
+    if (imgItem) {
+      const f = imgItem.getAsFile();
+      if (f) {
+        // Give large PNG uploads up to 5s before releasing Ctrl+V so the image lands first.
+        let settled = false;
+        const release = () => { if (!settled) { settled = true; finish(null); } };
+        const imgTimer = setTimeout(release, 5000);
+        clipHist.sendImageBlob(f).finally(() => { clearTimeout(imgTimer); release(); });
+        return;
+      }
+    }
+  }
+  finish(cd ? cd.getData("text/plain") : null);
 });
 
 function releaseAll(notify = true) {
@@ -2887,6 +3335,16 @@ var follow = {
     follow.frame(w);
     $("followchip").hidden = false;
     $("followchip").firstChild.textContent = `Following ${w.title || "a window"}`;
+    if (!$("follow-watch")) {
+      const wb = el("button", "", "👀"); wb.id = "follow-watch"; wb.title = "Tell me when this window settles or changes";
+      wb.onclick = () => { if (follow.win) regionSel.ask(follow.win.x, follow.win.y, follow.win.w, follow.win.h, follow.win); };
+      $("followchip").insertBefore(wb, $("followchip").lastChild);
+      if (pip.can()) {
+        const pb = el("button", "", "⧉"); pb.id = "follow-pip"; pb.title = "Pop out this window";
+        pb.onclick = () => { if (follow.win) pip.open({ x: follow.win.x, y: follow.win.y, w: follow.win.w, h: follow.win.h }); };
+        $("followchip").insertBefore(pb, $("followchip").lastChild);
+      }
+    }
     clearTimeout(follow.timer); follow.timer = setTimeout(follow.poll, 600);
   },
   // Zoom and pan so the window fills the view.
@@ -2968,6 +3426,12 @@ var pip = {
     c.width = a.w; c.height = a.h; c.title = "Click to go back";
     c.style.cssText = "width:100vw;height:100vh;object-fit:contain;display:block";
     d.body.append(c);
+    // Fusion: turn any popped-out area into a live "Tell me when..." watch with one click.
+    const wb = d.createElement("button");
+    wb.textContent = "👀 Watch"; wb.title = "Tell me when this area changes or settles";
+    wb.style.cssText = "position:fixed;right:6px;bottom:6px;padding:3px 7px;border-radius:5px;border:1px solid #333;background:rgba(20,23,28,.85);color:#d6dae1;font:11px system-ui;cursor:pointer;opacity:.75";
+    wb.onclick = (ev) => { ev.stopPropagation(); window.focus(); regionSel.ask(a.x, a.y, a.w, a.h); };
+    d.body.append(wb);
     pip.ctx = c.getContext("2d", { alpha: false });
     c.onclick = () => { window.focus(); pip.close(); };
     w.addEventListener("pagehide", () => pip.closed());
@@ -3003,8 +3467,13 @@ var shell = {
     if (document.querySelector(".term")) return;
     const d = el("div", "dlg term"), box = el("div"), head = el("div", "head"), host = el("div", "host"), keys = el("div", "keys");
     let term = null, sock = null, ro = null, ended = false, ctrl = false;
-    const close = () => { if (sock) { sock.onclose = null; sock.close(); } if (ro) ro.disconnect(); if (term) term.dispose(); d.remove(); canvas.focus(); };
-    head.append(el("b", "", "Rescue shell"), el("span", "dim", "your login shell on the Spark"), btn("Close", close));
+    const close = () => { if (sock) { sock.onclose = null; sock.close(); } if (ro) ro.disconnect(); if (term) term.dispose(); if (shell.term === term) shell.term = null; d.remove(); canvas.focus(); };
+    let persist = !!lsJSON("sm-shell-persist", false);
+    const persLbl = el("label", "", "tmux "); persLbl.style.cssText = "display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--dim);cursor:pointer";
+    const persChk = el("input"); persChk.type = "checkbox"; persChk.checked = persist; persChk.style.width = "auto";
+    persLbl.title = "Keep session alive in tmux across disconnects (reopens terminal)";
+    persLbl.prepend(persChk);
+    head.append(el("b", "", "Rescue shell"), el("span", "dim", "your login shell on the Spark"), persLbl, btn("Close", close));
     box.append(head, host);
     if (coarse) box.append(keys);
     d.append(box); document.body.append(d);
@@ -3026,13 +3495,14 @@ var shell = {
       ended = false;
       let opened = false;
       const proto = location.protocol === "https:" ? "wss" : "ws";
-      sock = new WebSocket(`${proto}://${location.host}/api/shell?token=${encodeURIComponent(token)}&cols=${term.cols}&rows=${term.rows}`);
+      sock = new WebSocket(`${proto}://${location.host}/api/shell?token=${encodeURIComponent(token)}&cols=${term.cols}&rows=${term.rows}${persist ? "&persist=1" : ""}`);
       sock.binaryType = "arraybuffer";
       sock.onopen = () => { opened = true; };
       sock.onmessage = (e) => {
         if (typeof e.data !== "string") return term.write(new Uint8Array(e.data));
         const m = JSON.parse(e.data);
-        if (m.t === "exit") { ended = true; term.write(`\r\n\x1b[2m[the shell ended${m.code != null ? `, code ${m.code}` : ""}: press Enter for a new one]\x1b[0m\r\n`); }
+        if (m.t === "meta") { head.querySelector(".dim").textContent = m.tmux ? "persistent tmux session (spark-rescue)" : "your login shell on the Spark"; }
+        else if (m.t === "exit") { ended = true; term.write(`\r\n\x1b[2m[the shell ended${m.code != null ? `, code ${m.code}` : ""}: press Enter for a new one]\x1b[0m\r\n`); }
         else if (m.t === "error") { ended = true; term.write(`\r\n\x1b[31m${m.msg}\x1b[0m\r\n`); }
       };
       sock.onclose = () => {
@@ -3055,10 +3525,19 @@ var shell = {
     term.onResize(({ cols, rows }) => { if (sock && sock.readyState === 1) sock.send(JSON.stringify({ t: "size", cols, rows })); });
     ro = new ResizeObserver(() => { try { fit.fit(); } catch {} });
     ro.observe(host);
+    persChk.onchange = () => {
+      persist = persChk.checked; lsSet("sm-shell-persist", JSON.stringify(persist));
+      if (sock) { sock.onclose = null; sock.close(); }
+      term.reset(); connectShell();
+    };
     // Phone keyboards have no Esc, Tab, Ctrl or arrows.
-    for (const [label, seq] of [["Esc", "\x1b"], ["Tab", "\t"], ["Ctrl", null], ["↑", "\x1b[A"], ["↓", "\x1b[B"], ["←", "\x1b[D"], ["→", "\x1b[C"], ["|", "|"], ["~", "~"], ["/", "/"], ["-", "-"]]) {
-      const b = btn(label, () => {
-        if (seq === null) { ctrl = !ctrl; b.classList.toggle("on", ctrl); } else put(seq);
+    for (const [label, seq] of [["Esc", "\x1b"], ["Tab", "\t"], ["Ctrl", null], ["↑", "\x1b[A"], ["↓", "\x1b[B"], ["←", "\x1b[D"], ["→", "\x1b[C"], ["|", "|"], ["~", "~"], ["/", "/"], ["-", "-"], ["Paste", "__PASTE__"]]) {
+      const b = btn(label, async () => {
+        if (seq === null) { ctrl = !ctrl; b.classList.toggle("on", ctrl); }
+        else if (seq === "__PASTE__") {
+          const t = EMBED ? await bridge.paste() : await navigator.clipboard.readText().catch(() => "");
+          if (t) put(t);
+        } else put(seq);
         term.focus();
       });
       if (seq === null) b.classList.add("ctl");
