@@ -108,6 +108,40 @@ the track again. Embedded tags and cover art use ffprobe and ffmpeg.
 If the browser cannot decode a track, the Spark tries to convert it to
 MP3 before playback (up to 64 MiB of output and two minutes of conversion).
 
+## Music library, sound and device controls
+
+- In **Files → Music library**, search the listed Downloads tracks by filename,
+  artist, album or title. Tags load while the library is open. The Files panel
+  lists up to 300 recent files. Use **Play all** to play the filtered results.
+- To create a playlist, queue tracks with **+**, reorder them in **Queue**,
+  then choose **Save playlist**. Lists are stored in this browser and refer
+  to filenames. To edit one, play it, change the queue and save under the same name.
+- Select **EQ · Spectrum** on the player for a live spectrum and five bands
+  from 60 Hz to 12 kHz. Flat, Bass boost and Voice are starting points.
+  EQ affects file playback. For desktop audio, **Auto** adapts Opus bitrate
+  to network latency and increases buffering after repeated underruns.
+- Open Spark Monitor on another device. Pick its name in the player and click
+  **Move**, then **Play here** on the destination within 30 seconds. The receiver
+  replaces its queue and starts at the position sent. The sender pauses when
+  playback is acknowledged. This works for up to 300 tracks in the same
+  server session. A separate phone desktop may have its own viewer list.
+
+### Listen to one application
+
+Start playback in the app on the Spark. As the desktop controller, open
+the speaker panel and refresh **Source**. Choose a playback stream, then
+**Start listening**. A browser can combine several tabs into one stream.
+If a tab creates a new stream, refresh and reselect it.
+
+This feature requires `pactl` (Ubuntu package `pulseaudio-utils`) with
+JSON support and a PulseAudio-compatible server supporting null sinks and
+loopback. A temporary output isolates the selected stream. By default a
+loopback also plays it on the original output. **Private** skips that loopback.
+This affects only the selected stream while listening. Stopping, switching
+sources, losing the session, or pausing background audio can restore local
+sound. Other streams and newly opened tabs can still be audible on the Spark.
+File playback in the music player already stays on the receiving browser.
+
 ## Screenshots
 
 <p align="center">

@@ -426,6 +426,21 @@
 #music input { accent-color:#91cc3d; flex:1; min-width:0; width:60px; cursor:pointer }
 #music .play { background:#91cc3d; color:#0f1706; width:33px; height:33px; border-radius:50% }
 #music .queue { max-height:155px; overflow:auto; margin-top:9px; border-top:1px solid #38414b; padding-top:6px }
+#music select,#library select,#library input,#sound-source { min-width:0; flex:1; background:#11151b; color:var(--text,#ebeff3); border:1px solid #38414b; border-radius:6px; padding:6px; }
+#music .tones { padding:6px; background:#11151b; border-radius:8px; }
+#music .bands label { flex:1; min-width:0; font-size:11px; text-align:center }
+#music .bands input { width:100%; margin:0; display:block }
+#music canvas { width:100%; height:54px; display:block }
+#library { margin:12px 0; background:var(--raise); padding:10px; border-radius:9px }
+#library summary { cursor:pointer; color:var(--text); font-weight:bold }
+#library-count { float:right; color:var(--dim); font-weight:normal }
+#library input { width:100%; margin:8px 0 }
+#library-rows { max-height:40vh; overflow:auto }
+#library .song, #music-offer { display:flex; align-items:center; gap:6px; padding:6px 0; border-bottom:1px solid var(--line) }
+#library .track-label,#library small { min-width:0; flex:1; white-space:nowrap; text-overflow:ellipsis; overflow:hidden }
+#library small { display:block; color:var(--dim); margin-top:3px }
+#music-offer { position:fixed; z-index:36; top:50px; left:50%; transform:translateX(-50%); background:var(--raise); padding:14px; border-radius:10px; width:min(440px,94vw); overflow-wrap:anywhere }
+#music-offer[hidden],#music [hidden] { display:none }
 #music .active,.track-btn { color:#a3d957 }
 #music.compact .expand { display:none }
 #music.detached { position:static; width:100%; max-height:100vh; border:0; box-shadow:none }
@@ -446,11 +461,22 @@
       <button class="list">Queue</button>
       <button class="mute" title="Mute">Volume</button><input class="level" type="range" min="0" max="100" aria-label="Music volume">
     </div>
+    <div class="row"><button class="eq">EQ · Spectrum</button><button class="save-list">Save playlist</button></div>
+    <div class="tones" hidden>
+      <canvas width="300" height="54" aria-label="Frequency spectrum"></canvas>
+      <div class="bands row"><label>60 Hz<input type="range" min="-12" max="12" value="0"></label><label>250 Hz<input type="range" min="-12" max="12" value="0"></label><label>1 kHz<input type="range" min="-12" max="12" value="0"></label><label>4 kHz<input type="range" min="-12" max="12" value="0"></label><label>12 kHz<input type="range" min="-12" max="12" value="0"></label></div>
+      <div class="row"><button class="flat">Flat</button><button class="bass">Bass boost</button><button class="voice">Voice</button></div>
+    </div>
+    <div class="row handoff-row" hidden><select class="target" aria-label="Destination device"></select><button class="transfer">Move</button></div>
     <div class="queue" hidden></div>
   </div>
 </section>
+<div id="music-offer" role="status" hidden><span id="music-offer-text"></span><button class="tb" id="music-accept">Play here</button><button class="tb" id="music-decline">Dismiss</button></div>
 <dialog id="sound" aria-labelledby="sound-title">
   <header><strong id="sound-title">Desktop audio</strong><button id="sound-close">Done</button></header>
+  <label>Source <select id="sound-source"><option value="">System audio</option></select><button type="button" id="sound-refresh" title="Refresh playback streams">↻</button></label>
+  <div id="source-help" style="margin-bottom:12px;color:var(--dim)"></div>
+  <label id="private-row" hidden>Private · silence this app on Spark <input id="private-app" type="checkbox"></label>
   <label>Local volume <input id="volume" type="range" min="0" max="100"><output id="volume-value"></output></label>
   <label>Quality <select id="sound-quality">
     <option value="auto">Auto · network</option><option value="48">Data saver · 48 kbps</option>
@@ -561,6 +587,12 @@
     <div class="btnrow"><button class="tb" id="f-up">Upload files…</button><button class="tb" id="f-reload">Refresh</button></div>
     <div class="note" style="color:var(--dim);margin:8px 0;line-height:1.4">Or drop files anywhere on this window. They go to <span id="f-dir">~/Downloads</span> on the Spark.</div>
     <div class="note" id="file-music-hint" hidden>▶ Play here · + Add to queue · Click the name to download</div>
+    <details id="library">
+      <summary>Music library <span id="library-count"></span></summary>
+      <input id="library-search" type="search" placeholder="Search tracks, artists and albums" aria-label="Search music">
+      <div class="btnrow"><select id="library-list" aria-label="Playlist"></select><button class="tb" id="library-play">Play all</button><button class="tb" id="library-delete">Delete</button></div>
+      <div id="library-rows"></div>
+    </details>
     <div id="uploads"></div>
     <table><thead><tr><th>Name</th><th class="n">Size</th><th class="n">Modified</th></tr></thead><tbody id="files"></tbody></table>
     <input type="file" id="f-input" multiple hidden>
@@ -987,7 +1019,7 @@ function onText(m) {
     case "q": autoQ = m.auto ? m.v : null; break;
     case "P": rtt = performance.now() - m.i; break;
     case "ctl": {
-      const had = control; control = m.control; viewers = m.viewers; ctlInfo = m; updateControl();
+      const had = control; control = m.control; viewers = m.viewers; ctlInfo = m; updateControl(); music.devices();
       if (control && !had) { phone.autoApply(); if (everCtl) bridge.haptic("success"); }
       everCtl = true; spark.renderViewers(); break;
     }
@@ -1001,6 +1033,9 @@ function onText(m) {
     case "clipget": clipboard.onGet(m.text); break;
     case "phone": phone.onState(m.p); break;
     case "modes": onModes(m); break;
+    case "musicOffer": music.offer(m); break;
+    case "musicAck": music.ack(m); break;
+    case "sources": audio.sources(m); break;
     case "audio": audio.onInfo(m); break;
     case "features":
       $("res").disabled = false;
@@ -1115,24 +1150,29 @@ const audio = {
       const code = `class Ring extends AudioWorkletProcessor {
         constructor() {
           super();
-          this.cap = 48000; // 1s ring buffer
+          this.cap = 48000; this.target = 2400; // 1s ring buffer
           this.l = new Float32Array(this.cap); this.r = new Float32Array(this.cap);
           this.rd = 0; this.wr = 0; this.started = false;
           this.port.onmessage = (e) => {
             if (e.data === null) { this.rd = this.wr = 0; this.started = false; return; }
+            if (typeof e.data === "number") { this.target = e.data; return; }
             const [cl, cr] = e.data; const n = cl.length;
             let avail = (this.wr - this.rd + this.cap) % this.cap;
             if (avail + n >= this.cap - 128) this.rd = (this.wr - 2880 + this.cap) % this.cap; // ~60ms jitter target
             for (let i = 0; i < n; i++) { const w = (this.wr + i) % this.cap; this.l[w] = cl[i]; this.r[w] = cr[i]; }
             this.wr = (this.wr + n) % this.cap;
-            if (!this.started && ((this.wr - this.rd + this.cap) % this.cap) >= 2400) this.started = true;
+            if (!this.started && ((this.wr - this.rd + this.cap) % this.cap) >= this.target) this.started = true;
           };
         }
         process(_, outputs) {
           const out = outputs[0]; if (!out || !out.length) return true;
           const ol = out[0], or_ = out[1] || ol;
           const avail = (this.wr - this.rd + this.cap) % this.cap;
-          if (!this.started || avail < ol.length) { ol.fill(0); if (or_ !== ol) or_.fill(0); if (avail === 0) this.started = false; return true; }
+          if (!this.started || avail < ol.length) {
+            if (this.started) this.port.postMessage("underrun");
+            this.started = false;
+            ol.fill(0); if (or_ !== ol) or_.fill(0); return true;
+          }
           for (let i = 0; i < ol.length; i++) { const r = (this.rd + i) % this.cap; ol[i] = this.l[r]; if (or_ !== ol) or_[i] = this.r[r]; }
           this.rd = (this.rd + ol.length) % this.cap;
           return true;
@@ -1142,8 +1182,28 @@ const audio = {
       const u = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
       try { await this.actx.audioWorklet.addModule(u); } finally { URL.revokeObjectURL(u); }
       this.worklet = new AudioWorkletNode(this.actx, "sm-ring", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+      this.worklet.port.onmessage = () => this.underrun();
       this.worklet.connect(this.gain);
     } catch { this.worklet = null; }
+  },
+  starved: 0, slowUntil: 0,
+  underrun() {
+    if (!this.active() || settings.soundQuality !== "auto" || ++this.starved < 2) return;
+    this.slowUntil = performance.now() + 45000;
+    this.worklet?.port.postMessage(5760); // refill 120 ms before restarting
+  },
+  sources(m) {
+    const select = $("sound-source"), prior = select.value;
+    select.replaceChildren(new Option("System audio",""));
+    for (const s of m.list || []) select.add(new Option(s.name + " · " + s.id,s.id));
+    if (prior && !m.error && ![...select.options].some(o => o.value === prior)) {
+      select.add(new Option("Stream ended · " + prior,prior));
+      if (this.on) this.toggle();
+    }
+    if (prior && m.error) select.add(new Option("Selected stream · " + prior,prior));
+    select.value = prior;
+    $("source-help").textContent = m.error || (prior ? "Stopping or disconnecting restores local playback." :
+      m.list?.length ? "Choose an app stream or listen to the full output." : "Start audio on the Spark, then refresh sources.");
   },
   only: false, generation: 0, failures: 0, fallback: false,
   active() { return this.on && (!document.hidden || settings.backgroundAudio); },
@@ -1167,11 +1227,12 @@ const audio = {
     $("snd-waves").setAttribute("opacity", this.on ? "1" : ".35");
     $("listen").textContent = this.on ? "Stop listening" : "Start listening";
     $("retry-sound").hidden = !this.on;
-    settings.audio = this.on; save();
+    settings.audio = this.on && !$("sound-source").value; save();
     if (this.on) await this.request();
   },
   bitrate() {
     if (settings.soundQuality !== "auto") return Number(settings.soundQuality) || 128;
+    if (performance.now() < this.slowUntil) return 48;
     return rtt > 180 ? 48 : rtt > 80 ? 128 : 192;
   },
   async request() {
@@ -1196,7 +1257,8 @@ const audio = {
           .then(r => r.supported).catch(() => false);
       if (id !== this.generation || !this.active()) return;
       this.target = this.bitrate();
-      send({ t: "audio", on: true, opus, kbps: this.target });
+      send({ t: "audio", on: true, opus, kbps: this.target,
+        source: $("sound-source").value === "" ? null : Number($("sound-source").value), private: $("private-app").checked });
     } catch (e) {
       if (id === this.generation) this.status("Cannot start audio. Click Retry. " + e.message);
     }
@@ -1212,6 +1274,7 @@ const audio = {
   },
   onInfo(m) {
     if (!this.active() || !this.actx) return;
+    if (m.routeError) { this.toggle(); this.status(m.routeError); toast(m.routeError,"bad"); return; }
     if (m.error) return this.failed(m.error);
     this.format = m.codec.toUpperCase() + " · " + m.kbps + " kbps · 48 kHz stereo";
     this.status("Waiting for audio · " + this.format);
@@ -1269,7 +1332,10 @@ const audio = {
     const src = a.createBufferSource(); src.buffer = buf; src.connect(this.gain);
     const now = a.currentTime;
     // Small jitter buffer; jump back if we drift too far behind or ahead.
-    if (this.playAt < now + 0.01 || this.playAt > now + 0.35) this.playAt = now + 0.06;
+    if (this.playAt < now + 0.01 || this.playAt > now + 0.35) {
+      if (this.playAt) this.underrun();
+      this.playAt = now + (settings.soundQuality === "auto" && performance.now() < this.slowUntil ? 0.12 : 0.06);
+    }
     src.start(this.playAt);
     this.playAt += n / 48000;
   },
@@ -1285,7 +1351,17 @@ const audio = {
     if (this.actx && this.actx.state === "running") this.actx.suspend().catch(() => {});
   },
 };
-$("b-audio").onclick = () => $("sound").showModal();
+$("b-audio").onclick = () => { $("sound").showModal(); send({t:"sources"}); };
+$("sound-refresh").onclick = e => { e.preventDefault(); send({t:"sources"}); };
+$("sound-source").onchange = () => {
+  const app = $("sound-source").value !== "";
+  $("private-row").hidden = !app;
+  settings.audio = audio.on && !app; save();
+  $("private-app").checked = false;
+  $("source-help").textContent = app ? "Stopping or disconnecting restores local playback." : "Plays the default output.";
+  if (audio.on) audio.request();
+};
+$("private-app").onchange = () => { if (audio.on) audio.request(); };
 $("sound-close").onclick = () => $("sound").close();
 $("listen").onclick = () => audio.toggle();
 $("retry-sound").onclick = () => audio.request();
@@ -1300,7 +1376,7 @@ $("volume").oninput = e => {
 $("sound-quality").value = settings.soundQuality;
 $("sound-quality").onchange = e => {
   settings.soundQuality = e.target.value; save();
-  audio.fallback = false;
+  audio.fallback = false; audio.starved = 0; audio.slowUntil = 0; audio.worklet?.port.postMessage(2400);
   if (audio.on) audio.request();
 };
 $("background-audio").checked = settings.backgroundAudio;
@@ -1312,9 +1388,14 @@ $("audio-only").onchange = e => {
 $("return-screen").onclick = () => audio.picture(false);
 // Require two consecutive samples before changing encoders.
 setInterval(() => {
-  if (!audio.active() || audio.codec !== "opus" || settings.soundQuality !== "auto") return;
+  if (!audio.active()) return;
+  if ($("sound-source").value) send({t:"sources"});
+  audio.starved = 0;
+  if (settings.soundQuality !== "auto") return;
+  if (performance.now() >= audio.slowUntil) audio.worklet?.port.postMessage(2400);
+  if (audio.codec !== "opus") return;
   const rate = audio.bitrate();
-  if (rate !== audio.target && rate === audio.previousRate) audio.request();
+  if (rate !== audio.target && (rate === audio.previousRate || performance.now() < audio.slowUntil)) audio.request();
   audio.previousRate = rate;
 }, 10000);
 
@@ -1795,7 +1876,7 @@ const music = (() => {
     find(".cover").textContent = "♫";
   }
   function stop() {
-    current = null; queue.length = 0; release(); box.hidden = true; find(".queue").replaceChildren();
+    outgoing = incoming = null; current = null; queue.length = 0; release(); box.hidden = true; find(".queue").replaceChildren();
     popup?.close();
     if (session) {
       session.metadata = null;
@@ -1819,12 +1900,7 @@ const music = (() => {
   async function describe(track, signal) {
     const data = await info(track, "tags", signal);
     if (signal.aborted) return;
-    for (const part of [data.format, ...(data.streams || [])]) {
-      for (const [k,v] of Object.entries(part?.tags || {})) {
-        const key = k.toLowerCase();
-        if (["artist", "album", "title"].includes(key) && v) track[key] = v;
-      }
-    }
+    readTags(track,data);
     metadata();
     if (!data.streams?.some(s => s.disposition?.attached_pic)) return;
     const blob = await info(track, "cover", signal);
@@ -1834,14 +1910,23 @@ const music = (() => {
     find(".cover").style.backgroundImage = "url(" + cover + ")";
     metadata();
   }
+  function readTags(track,data) {
+    for (const part of [data.format, ...(data.streams || [])]) {
+      for (const [k,v] of Object.entries(part?.tags || {})) {
+        const key = k.toLowerCase();
+        if (["artist", "album", "title"].includes(key) && v) track[key] = v;
+      }
+    }
+  }
   function play() {
+    if (ctx || settings.eq?.some(v => v)) equalize();
     media.play().catch(e => {
       if (e.name === "NotAllowedError") note("Press Play to start");
     });
   }
-  async function select(track) {
+  async function select(track, handover = null) {
     if (!track) return;
-    release(); current = track; request = new AbortController();
+    release(); outgoing = null; incoming = handover; current = track; request = new AbortController();
     const { signal } = request;
     box.hidden = false;
     note("Loading…"); metadata(); timeline();
@@ -1882,7 +1967,16 @@ const music = (() => {
     else note("Queue finished · Press Play to replay");
   };
   media.ontimeupdate = media.ondurationchange = timeline;
-  media.onplaying = () => { if (current) note(label()); };
+  media.onloadedmetadata = () => {
+    if (incoming && Number.isFinite(media.duration)) media.currentTime = Math.min(media.duration, incoming.position);
+  };
+  media.onplaying = () => {
+    if (current) note(label());
+    if (incoming && !media.seeking) {
+      send({ t:"musicAck", to:incoming.from, nonce:incoming.nonce });
+      incoming = null;
+    }
+  };
   media.onplay = media.onpause = () => {
     find(".play").textContent = media.paused ? "▶" : "Ⅱ";
     find(".play").title = media.paused ? "Play" : "Pause";
@@ -1904,7 +1998,7 @@ const music = (() => {
   find(".collapse").onclick = e => {
     const small = box.classList.toggle("compact");
     e.currentTarget.title = small ? "Expand" : "Collapse";
-    e.currentTarget.textContent = small ? "+" : "−"; fit();
+    e.currentTarget.textContent = small ? "+" : "−"; fit(); draw();
   };
   function place(x, y) {
     box.style.bottom = "auto";
@@ -1941,14 +2035,188 @@ const music = (() => {
   };
   addEventListener("pagehide", () => popup?.close());
   function add(name, now) {
-    const track = { name, title: name.replace(/\.[^.]+$/, ""), artist: "", album: "" };
+    const track = trackFor(name);
     const existing = now && queue.find(item => item.name === name);
     if (!existing) queue.push(track);
     if (now || !current) select(existing || track);
     else { render(); toast("Added to queue", "good"); }
     if (popup) popup.focus();
   }
-  return { add, stop };
+  // One opt-in audio graph for the music element, including the pop-out.
+  let ctx, analyser, filters, frame;
+  const bands = [60, 250, 1000, 4000, 12000];
+  function equalize() {
+    if (!ctx) {
+      ctx = new AudioContext();
+      let last = ctx.createMediaElementSource(media);
+      filters = bands.map((hz, i) => {
+        const node = ctx.createBiquadFilter();
+        node.type = !i ? "lowshelf" : i === bands.length - 1 ? "highshelf" : "peaking";
+        node.frequency.value = hz;
+        last.connect(node); last = node;
+        return node;
+      });
+      analyser = ctx.createAnalyser(); analyser.fftSize = 1024;
+      last.connect(analyser); analyser.connect(ctx.destination);
+    }
+    ctx.resume().catch(() => note("Press Play to resume audio"));
+    filters.forEach((f,i) => f.gain.setTargetAtTime(settings.eq?.[i] || 0, ctx.currentTime, .02));
+  }
+  const spectrum = find("canvas"), paint = spectrum.getContext("2d"), bins = new Uint8Array(512);
+  function draw() {
+    cancelAnimationFrame(frame);
+    if (!analyser || find(".tones").hidden || box.hidden || media.paused || box.classList.contains("compact")) return;
+    analyser.getByteFrequencyData(bins);
+    paint.clearRect(0, 0, 300, 54);
+    for (let i = 0; i < 50; i++) {
+      const start = Math.floor(500 ** (i / 50)), end = Math.ceil(500 ** ((i+1) / 50));
+      const h = Math.max(1, Math.max(...bins.subarray(start,end)) / 5);
+      paint.fillStyle = "hsl(" + (86 + i) + " 60% 58%)";
+      paint.fillRect(6*i,54-h,4,h);
+    }
+    frame = requestAnimationFrame(draw);
+  }
+  const sliders = [...find(".bands").querySelectorAll("input")];
+  function preset(values) {
+    settings.eq = values; save();
+    sliders.forEach((s,i) => { s.value = values[i]; s.title = values[i] + " dB"; });
+    if (ctx) equalize();
+  }
+  sliders.forEach(s => { s.oninput = () => preset(sliders.map(v => Number(v.value))); });
+  find(".flat").onclick = () => preset([0,0,0,0,0]);
+  find(".bass").onclick = () => preset([5,3,0,-1,0]);
+  find(".voice").onclick = () => preset([-4,-2,3,4,0]);
+  find(".eq").onclick = () => {
+    find(".tones").hidden = !find(".tones").hidden;
+    if (!find(".tones").hidden) {
+      preset(settings.eq || [0,0,0,0,0]); equalize(); draw();
+    }
+    fit();
+  };
+  media.addEventListener("play", draw);
+
+  // Handoff is a targeted offer. Only stop the sender after actual playback.
+  let outgoing, incoming, offerTimer;
+  function devices() {
+    const target = find(".target"), value = target.value;
+    target.replaceChildren(new Option("Move playback to…", ""));
+    for (const v of ctlInfo?.list || []) {
+      if (v.id !== ctlInfo.you) target.add(new Option(v.name + " · " + v.id, v.id));
+    }
+    if ([...target.options].some(o => o.value === value)) target.value = value;
+    find(".handoff-row").hidden = target.options.length === 1;
+    fit();
+  }
+  find(".transfer").onclick = () => {
+    const to = Number(find(".target").value);
+    if (!to) return note("Choose another connected device");
+    if (queue.length > 300) return note("Move up to 300 tracks at a time");
+    const nonce = crypto.getRandomValues(new Uint32Array(1))[0];
+    outgoing = { to, nonce };
+    send({ t:"musicOffer", to, nonce, tracks:queue.map(t => t.name), index:index(), position:media.currentTime });
+    note("Waiting for the other device…");
+    setTimeout(() => { if (outgoing?.nonce === nonce) { outgoing = null; note("Transfer expired"); } }, 30000);
+  };
+  function offer(m) {
+    const sender = ctlInfo?.list.find(v => v.id === m.from);
+    if (!sender || !$("music-offer").hidden) return;
+    $("music-offer").hidden = false;
+    $("music-offer-text").textContent = sender.name + " wants to move “" + m.tracks[m.index] + "” here. Replace this queue?";
+    clearTimeout(offerTimer);
+    const dismiss = () => { $("music-offer").hidden = true; clearTimeout(offerTimer); };
+    $("music-decline").onclick = dismiss;
+    $("music-accept").onclick = () => { dismiss(); loadQueue(m.tracks, m.index, m); };
+    offerTimer = setTimeout(dismiss, 30000);
+  }
+  function ack(m) {
+    if (outgoing?.to === m.from && outgoing.nonce === m.nonce) {
+      outgoing = null; media.pause(); note("Playing on the other device");
+    }
+  }
+  function loadQueue(names, at = 0, handover = null) {
+    if (!names.length) return;
+    queue.splice(0, queue.length, ...names.map(trackFor));
+    select(queue[at], handover);
+  }
+  function trackFor(name) {
+    return { name, title: name.replace(/\.[^.]+$/, ""), artist: "", album: "" };
+  }
+  const playlists = lsJSON("sm-music-lists", []);
+  const saved = $("library-list");
+  let tracks = [], scan = null;
+  const selected = () => playlists[Number(saved.value)];
+  function choose(n = -1) {
+    saved.replaceChildren(new Option("All tracks", "-1"));
+    playlists.forEach((p,i) => saved.add(new Option(p.name, i)));
+    saved.value = n; library();
+  }
+  function visible() {
+    const q = $("library-search").value.trim().toLowerCase();
+    const all = selected()?.tracks.map(name => tracks.find(t => t.name === name) || trackFor(name)) || tracks;
+    return all.filter(t => [t.title,t.name,t.artist,t.album].join(" ").toLowerCase().includes(q));
+  }
+  function library() {
+    const rows = $("library-rows"), items = visible();
+    $("library-delete").hidden = !selected();
+    $("library-play").disabled = !items.length;
+    $("library-count").textContent = items.length + " tracks";
+    rows.replaceChildren();
+    if (!$("library").open) return;
+    for (const t of items) {
+      const row = el("div","song"), name = el("div","track-label",t.title);
+      name.title = t.name;
+      name.append(el("small","",[t.artist,t.album].filter(Boolean).join(" · ") || t.name));
+      const play = btn("▶",() => add(t.name,true)), plus = btn("+",() => add(t.name,false));
+      play.title = "Play " + t.title; plus.title = "Queue " + t.title;
+      row.append(name,play,plus);
+      rows.append(row);
+    }
+  }
+  function storeLists(n) {
+    lsSet("sm-music-lists", JSON.stringify(playlists)); choose(n);
+  }
+  find(".save-list").onclick = () => {
+    const name = box.ownerDocument.defaultView.prompt("Save this queue as a playlist", selected()?.name || "")?.trim();
+    if (!name) return;
+    const n = playlists.findIndex(p => p.name === name);
+    if (n >= 0 && !box.ownerDocument.defaultView.confirm("Replace playlist “" + name + "”?")) return;
+    const pos = n < 0 ? playlists.length : n;
+    playlists[pos] = { name, tracks:queue.map(t => t.name) };
+    storeLists(pos); note("Saved “" + name + "” on this browser");
+  };
+  $("library-delete").onclick = () => {
+    if (selected() && confirm("Delete playlist “" + selected().name + "”?")) {
+      playlists.splice(Number(saved.value),1); storeLists(-1);
+    }
+  };
+  $("library-play").onclick = () => loadQueue(visible().map(t => t.name));
+  $("library-search").oninput = library;
+  saved.onchange = library;
+  async function scanTags() {
+    scan?.abort(); scan = new AbortController();
+    const { signal } = scan;
+    library();
+    if (!$("library").open) return;
+    let pending = 0;
+    for (const track of tracks) {
+      if (track.scanned) continue;
+      try {
+        const data = await info(track,"tags",signal);
+        if (signal.aborted) return;
+        readTags(track,data); track.scanned = true;
+      } catch { if (signal.aborted) return; }
+      if (++pending % 8 === 0) library();
+    }
+    library();
+  }
+  function catalog(files) {
+    tracks = files.filter(f => /\.(mp3|flac|wav|aac|m4a|ogg|oga|opus)$/i.test(f.name))
+      .map(f => tracks.find(t => t.name === f.name && t.mtime === f.mtime) || { ...trackFor(f.name), mtime:f.mtime });
+    scanTags();
+  }
+  $("library").ontoggle = scanTags;
+  choose();
+  return { add, stop, catalog, devices, offer, ack };
 })();
 
 // ---------- files ----------
@@ -1958,6 +2226,7 @@ const files = {
     if (!r || !r.ok) return;
     const j = await r.json();
     $("f-dir").textContent = j.dir;
+    music.catalog(j.files);
     const tb = $("files"); tb.innerHTML = "";
     $("file-music-hint").hidden = true;
     if (!j.files.length) tb.innerHTML = `<tr><td colspan="3" style="color:var(--dim)">The folder is empty.</td></tr>`;
@@ -3573,7 +3842,7 @@ function evdev(code) {
   return c;
 }
 function inRemote(e) {
-  if (audio.only || $("sound").open || e.target.closest("#music")) return false;
+  if (audio.only || $("sound").open || e.target.closest("#music,#music-offer")) return false;
   if (document.querySelector("#replay, .dlg, #region")) return false;
   return !$("overlay").classList.contains("show") && !e.target.closest("select, input, textarea, .menu, #panel");
 }

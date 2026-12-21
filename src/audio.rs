@@ -64,6 +64,7 @@ impl Sub {
 /// automatically stopped as soon as the last subscriber drops (even during silence).
 #[derive(Default)]
 pub struct AudioHub {
+    monitor: Option<String>,
     slots: [Mutex<Option<Shared>>; PROFILES.len()],
 }
 
@@ -78,6 +79,10 @@ fn profile(opus: bool, kbps: u16) -> usize {
 }
 
 impl AudioHub {
+    pub fn for_monitor(monitor: String) -> Self {
+        Self { monitor: Some(monitor), ..Self::default() }
+    }
+
     /// Subscribe a viewer to desktop audio. Returns a task handle that forwards packets
     /// to `out` (and errors to `misc`) until aborted or the viewer disconnects.
     pub fn subscribe(&self, opus: bool, kbps: u16, out: Sender<Message>, misc: Sender<Message>) -> tokio::task::JoinHandle<()> {
@@ -91,8 +96,9 @@ impl AudioHub {
                 let (tx, rx) = broadcast::channel::<AudioItem>(32);
                 let wake_check = Arc::new(Notify::new());
                 let (tx_run, wake_run) = (tx.clone(), wake_check.clone());
+                let monitor = self.monitor.clone();
                 let task = tokio::spawn(async move {
-                    if let Err(e) = capture_loop(tx_run.clone(), wake_run, kbps).await {
+                    if let Err(e) = capture_loop(tx_run.clone(), wake_run, kbps, monitor.as_deref()).await {
                         eprintln!("audio: {e:#}");
                         let _ = tx_run.send(AudioItem::Error(format!("{e:#}")));
                     }
@@ -154,13 +160,13 @@ async fn ensure_output() -> Result<()> {
 }
 
 /// Capture from PulseAudio/PipeWire until all subscribers disconnect or ffmpeg exits.
-async fn capture_loop(tx: broadcast::Sender<AudioItem>, wake_check: Arc<Notify>, kbps: u16) -> Result<()> {
-    ensure_output().await?;
+async fn capture_loop(tx: broadcast::Sender<AudioItem>, wake_check: Arc<Notify>, kbps: u16, monitor: Option<&str>) -> Result<()> {
+    if monitor.is_none() { ensure_output().await?; }
     let opus = kbps != 0;
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
         // Small capture fragments keep latency low.
-        .args(["-f", "pulse", "-fragment_size", &PCM_CHUNK.to_string(), "-i", "@DEFAULT_MONITOR@"])
+        .args(["-f", "pulse", "-fragment_size", &PCM_CHUNK.to_string(), "-i", monitor.unwrap_or("@DEFAULT_MONITOR@")])
         .args(["-ac", "2", "-ar", &RATE.to_string()]);
     if opus {
         cmd.args(["-c:a", "libopus", "-b:a", &format!("{kbps}k"), "-application", "lowdelay", "-frame_duration", "20"])

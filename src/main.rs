@@ -28,6 +28,7 @@ mod screenwatch;
 mod seedreel;
 mod shell;
 mod music;
+mod routing;
 mod web;
 mod windows;
 
@@ -1054,7 +1055,16 @@ enum ClientMsg {
         opus: bool,
         #[serde(default)]
         kbps: u16,
+        source: Option<u32>,
+        #[serde(default)]
+        private: bool,
     },
+    #[serde(rename = "sources")]
+    Sources,
+    #[serde(rename = "musicOffer")]
+    MusicOffer { to: u64, tracks: Vec<String>, index: usize, position: f64, nonce: u64 },
+    #[serde(rename = "musicAck")]
+    MusicAck { to: u64, nonce: u64 },
     /// The page says what it is ("Android phone", "Mac"), for devices without a tailnet name.
     #[serde(rename = "hello")]
     Hello { name: Option<String> },
@@ -1179,6 +1189,7 @@ async fn session(sock: WebSocket, app: Arc<App>, info: Info) {
 
     let mut stats_rx = app.stats.subscribe();
     let mut clip_rx = app.clipboard.as_ref().map(|c| c.subscribe());
+    let mut route_stop = app.shutdown.subscribe();
     let mut stop = app.shutdown.subscribe();
     let (closing_tx, mut closing_rx) = tokio::sync::oneshot::channel::<()>();
     let writer = tokio::spawn(async move {
@@ -1216,11 +1227,14 @@ async fn session(sock: WebSocket, app: Arc<App>, info: Info) {
         }
     });
 
+    let mut source_request: Option<tokio::task::JoinHandle<()>> = None;
+    let mut route: Option<routing::Route> = None;
     let mut audio: Option<tokio::task::JoinHandle<()>> = None;
     let input = &app.input;
     loop {
         let next = tokio::select! {
             r = tokio::time::timeout(DEAD_AFTER, stream.next()) => r,
+            _ = route_stop.changed(), if route.is_some() => break,
             _ = kick.notified() => {
                 // Let the writer deliver the "bye" first, or the page would just reconnect.
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1307,12 +1321,56 @@ async fn session(sock: WebSocket, app: Arc<App>, info: Info) {
                 let t = app.clipboard.as_ref().and_then(|c| c.current());
                 let _ = misc_tx.try_send(text(json!({ "t": "clipget", "text": t.as_deref() })));
             }
-            ClientMsg::Audio { on, opus, kbps } => {
+            ClientMsg::MusicOffer { to, tracks, index, position, nonce } => {
+                if to != id && tracks.len() <= 300 && index < tracks.len() && position.is_finite() && position >= 0.0
+                    && tracks.iter().all(|n| web::safe_name(n).as_ref() == Some(n) && music::mime(n).is_some())
+                {
+                    let clients = app.clients();
+                    if let Some(dest) = clients.map.get(&to) {
+                        let _ = dest.tx.try_send(text(json!({"t":"musicOffer","from":id,"tracks":tracks,"index":index,"position":position,"nonce":nonce})));
+                    }
+                }
+            }
+            ClientMsg::MusicAck { to, nonce } => {
+                if let Some(dest) = app.clients().map.get(&to) {
+                    let _ = dest.tx.try_send(text(json!({"t":"musicAck","from":id,"nonce":nonce})));
+                }
+            }
+            ClientMsg::Sources => {
+                if source_request.as_ref().is_some_and(|h| !h.is_finished()) { continue; }
+                let tx = misc_tx.clone();
+                source_request = Some(tokio::spawn(async move {
+                    let msg = match routing::sources().await {
+                        Ok(list) => json!({"t":"sources","list":list}),
+                        Err(_) => json!({"t":"sources","error":"Install pactl and check the Pulse audio session."}),
+                    };
+                    let _ = tx.try_send(text(msg));
+                }));
+            }
+            ClientMsg::Audio { on, opus, kbps, source, private } => {
                 if let Some(h) = audio.take() {
                     h.abort(); // drops subscriber; AudioHub stops ffmpeg when last listener leaves
                 }
+                if route.as_ref().is_some_and(|r| !on || Some(r.stream) != source || r.private != private)
+                    && let Some(mut r) = route.take()
+                {
+                    r.restore().await;
+                }
                 if on {
-                    audio = Some(app.audio.subscribe(opus, kbps, audio_tx.clone(), misc_tx.clone()));
+                    if let Some(stream) = source && route.is_none() {
+                        let result = if app.is_controller(id) {
+                            routing::Route::create(stream, private).await
+                        } else { Err(anyhow::anyhow!("Take desktop control to route an app")) };
+                        match result {
+                            Ok(r) => route = Some(r),
+                            Err(e) => {
+                                let _ = misc_tx.try_send(text(json!({"t":"audio","routeError":e.to_string()})));
+                                continue;
+                            }
+                        }
+                    }
+                    let hub = route.as_ref().map_or(&app.audio, |r| &r.hub);
+                    audio = Some(hub.subscribe(opus, kbps, audio_tx.clone(), misc_tx.clone()));
                 }
             }
             // Everything below changes the desktop: controller only.
@@ -1437,6 +1495,7 @@ async fn session(sock: WebSocket, app: Arc<App>, info: Info) {
     if let Some(h) = audio.take() {
         h.abort();
     }
+    if let Some(mut r) = route { r.restore().await; }
     app.capture.send(capture::Cmd::Leave(id));
     if let Some(t) = net_task {
         t.abort();

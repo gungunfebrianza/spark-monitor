@@ -27,6 +27,13 @@ await T.ev(`$("sound-quality").value = "pcm"; $("sound-quality").dispatchEvent(n
 await expect("PCM playback", 'audio.codec === "pcm" && audio.started');
 await expect("capture exit detected", 'audio.failures > 0');
 await expect("automatic retry", 'audio.codec === "pcm" && audio.started && !audio.failures');
+check("Auto responds to repeated underruns", await T.ev(`(() => {
+  const saved = settings.soundQuality; settings.soundQuality = "auto";
+  audio.underrun(); audio.underrun();
+  const reduced = audio.bitrate() === 48 && audio.slowUntil > performance.now();
+  settings.soundQuality = saved;
+  return reduced;
+})()`) === true);
 await T.ev('audio.toggle()');
 await expect("stopped", '!audio.on && audio.actx.state === "suspended"');
 const pid = fs.readFileSync(S + "/tone.pid", "utf8").trim();
