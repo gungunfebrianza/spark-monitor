@@ -1,0 +1,14 @@
+#!/bin/bash
+# Replace the Pulse input with a real-time tone. Leave video commands intact.
+export PATH="${PATH#*:}"
+args=("$@")
+if [[ " $* " == *" @DEFAULT_MONITOR@ "* ]]; then
+  while [[ "$1" != "@DEFAULT_MONITOR@" ]]; do shift; done
+  shift
+  if [[ " $* " == *" s16le "* ]] && mkdir "$E2E_DIR/first-pcm" 2>/dev/null; then
+    set -- -t 1 "$@"
+  fi
+  echo $$ > "$E2E_DIR/tone.pid"
+  exec ffmpeg -nostdin -loglevel error -re -f lavfi -i sine=frequency=440:sample_rate=48000 "$@"
+fi
+exec ffmpeg "${args[@]}"

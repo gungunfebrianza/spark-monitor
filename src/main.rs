@@ -262,7 +262,7 @@ pub struct App {
     phone_screen: Arc<phone::PhoneScreen>,
     /// Shared EventBus + HostProbe hub (stats, alerts, replay, lock, GPU).
     hub: Arc<bus::Hub>,
-    /// Shared audio broadcaster (one ffmpeg per codec across all viewers).
+    /// Shared audio broadcaster (one ffmpeg per preset across all viewers).
     audio: audio::AudioHub,
     /// Bumped by every join and leave: unified presence counter for display restore, monitor wake, and auto-lock.
     presence_gen: AtomicU64,
@@ -1045,7 +1045,13 @@ enum ClientMsg {
     Resolution { m: String, w: Option<f64>, h: Option<f64> },
     /// Desktop audio on/off; `opus` false means raw PCM.
     #[serde(rename = "audio")]
-    Audio { on: bool, opus: bool },
+    Audio {
+        on: bool,
+        #[serde(default)]
+        opus: bool,
+        #[serde(default)]
+        kbps: u16,
+    },
     /// The page says what it is ("Android phone", "Mac"), for devices without a tailnet name.
     #[serde(rename = "hello")]
     Hello { name: Option<String> },
@@ -1298,12 +1304,12 @@ async fn session(sock: WebSocket, app: Arc<App>, info: Info) {
                 let t = app.clipboard.as_ref().and_then(|c| c.current());
                 let _ = misc_tx.try_send(text(json!({ "t": "clipget", "text": t.as_deref() })));
             }
-            ClientMsg::Audio { on, opus } => {
+            ClientMsg::Audio { on, opus, kbps } => {
                 if let Some(h) = audio.take() {
                     h.abort(); // drops subscriber; AudioHub stops ffmpeg when last listener leaves
                 }
                 if on {
-                    audio = Some(app.audio.subscribe(opus, audio_tx.clone(), misc_tx.clone()));
+                    audio = Some(app.audio.subscribe(opus, kbps, audio_tx.clone(), misc_tx.clone()));
                 }
             }
             // Everything below changes the desktop: controller only.

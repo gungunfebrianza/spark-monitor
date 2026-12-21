@@ -60,40 +60,52 @@ impl Sub {
     }
 }
 
-/// Shared audio broadcaster: at most one ffmpeg process per codec (Opus / PCM),
+/// Shared audio broadcaster: at most one ffmpeg process per preset,
 /// automatically stopped as soon as the last subscriber drops (even during silence).
 #[derive(Default)]
 pub struct AudioHub {
-    opus: Mutex<Option<Shared>>,
-    pcm: Mutex<Option<Shared>>,
+    slots: [Mutex<Option<Shared>>; PROFILES.len()],
+}
+
+// Zero selects PCM. Limit the number of encoders regardless of client input.
+const PROFILES: [u16; 6] = [128, 48, 64, 192, 256, 0];
+
+fn profile(opus: bool, kbps: u16) -> usize {
+    if !opus {
+        return PROFILES.len() - 1;
+    }
+    PROFILES.iter().position(|&rate| rate != 0 && rate == kbps).unwrap_or(0)
 }
 
 impl AudioHub {
     /// Subscribe a viewer to desktop audio. Returns a task handle that forwards packets
     /// to `out` (and errors to `misc`) until aborted or the viewer disconnects.
-    pub fn subscribe(&self, opus: bool, out: Sender<Message>, misc: Sender<Message>) -> tokio::task::JoinHandle<()> {
-        let slot = if opus { &self.opus } else { &self.pcm };
+    pub fn subscribe(&self, opus: bool, kbps: u16, out: Sender<Message>, misc: Sender<Message>) -> tokio::task::JoinHandle<()> {
+        let index = profile(opus, kbps);
+        let kbps = PROFILES[index];
+        let slot = &self.slots[index];
         let mut sub = {
             let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-            let alive = guard.as_ref().is_some_and(|s| !s.task.is_finished());
-            if !alive {
-                let (tx, _) = broadcast::channel::<AudioItem>(32);
+            let alive = guard.as_ref().is_some_and(|s| !s.task.is_finished() && s.tx.receiver_count() > 0);
+            let first = if !alive {
+                let (tx, rx) = broadcast::channel::<AudioItem>(32);
                 let wake_check = Arc::new(Notify::new());
                 let (tx_run, wake_run) = (tx.clone(), wake_check.clone());
                 let task = tokio::spawn(async move {
-                    if let Err(e) = capture_loop(tx_run.clone(), wake_run, opus).await {
+                    if let Err(e) = capture_loop(tx_run.clone(), wake_run, kbps).await {
                         eprintln!("audio: {e:#}");
                         let _ = tx_run.send(AudioItem::Error(format!("{e:#}")));
                     }
                 });
                 *guard = Some(Shared { tx, wake_check, task });
-            }
+                Some(rx)
+            } else { None };
             let s = guard.as_ref().expect("just created");
-            Sub { rx: s.tx.subscribe(), _wake: WakeOnDrop(s.wake_check.clone()) }
+            Sub { rx: first.unwrap_or_else(|| s.tx.subscribe()), _wake: WakeOnDrop(s.wake_check.clone()) }
         };
 
         tokio::spawn(async move {
-            let info = serde_json::json!({ "t": "audio", "codec": if opus { "opus" } else { "pcm" }, "rate": RATE, "ch": 2 });
+            let info = serde_json::json!({ "t": "audio", "codec": if opus { "opus" } else { "pcm" }, "kbps": if opus { kbps } else { 1536 }, "rate": RATE, "ch": 2 });
             if out.send(Message::Text(info.to_string().into())).await.is_err() {
                 return;
             }
@@ -118,15 +130,40 @@ impl AudioHub {
     }
 }
 
+// Keep existing outputs (including auto_null) and only create a virtual
+// sink when Pulse explicitly reports an empty list.
+async fn ensure_output() -> Result<()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = LOCK.lock().await;
+    let pactl = |args: &[&str]| {
+        let mut cmd = Command::new("pactl");
+        cmd.args(args).kill_on_drop(true);
+        async move { tokio::time::timeout(std::time::Duration::from_secs(3), cmd.output()).await }
+    };
+    let Ok(Ok(list)) = pactl(&["list", "short", "sinks"]).await else {
+        return Ok(()); // pactl is optional
+    };
+    if list.status.success() && list.stdout.iter().all(u8::is_ascii_whitespace) {
+        let result = pactl(&["load-module", "module-null-sink", "sink_name=spark_monitor", "rate=48000", "channels=2"])
+            .await.context("Virtual audio output timed out")??;
+        if !result.status.success() {
+            bail!("Cannot create virtual output. Check module-null-sink support.");
+        }
+    }
+    Ok(())
+}
+
 /// Capture from PulseAudio/PipeWire until all subscribers disconnect or ffmpeg exits.
-async fn capture_loop(tx: broadcast::Sender<AudioItem>, wake_check: Arc<Notify>, opus: bool) -> Result<()> {
+async fn capture_loop(tx: broadcast::Sender<AudioItem>, wake_check: Arc<Notify>, kbps: u16) -> Result<()> {
+    ensure_output().await?;
+    let opus = kbps != 0;
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
         // Small capture fragments keep latency low.
         .args(["-f", "pulse", "-fragment_size", &PCM_CHUNK.to_string(), "-i", "@DEFAULT_MONITOR@"])
         .args(["-ac", "2", "-ar", &RATE.to_string()]);
     if opus {
-        cmd.args(["-c:a", "libopus", "-b:a", "128k", "-application", "lowdelay", "-frame_duration", "20"])
+        cmd.args(["-c:a", "libopus", "-b:a", &format!("{kbps}k"), "-application", "lowdelay", "-frame_duration", "20"])
             .args(["-page_duration", "20000", "-flush_packets", "1", "-f", "ogg", "pipe:1"]);
     } else {
         cmd.args(["-f", "s16le", "pipe:1"]);
@@ -159,7 +196,7 @@ async fn capture_loop(tx: broadcast::Sender<AudioItem>, wake_check: Arc<Notify>,
         };
         if n == 0 {
             let status = child.wait().await?;
-            bail!("audio capture stopped ({status}); is there an audio output device?");
+            bail!("audio capture stopped ({status}); check the Spark audio session, pactl and ffmpeg Pulse support");
         }
         let packets = if opus {
             ogg.push(&buf[..n])
@@ -243,6 +280,16 @@ impl Ogg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_profiles() {
+        for rate in [48, 64, 128, 192, 256] {
+            assert_eq!(PROFILES[profile(true, rate)], rate);
+        }
+        assert_eq!(PROFILES[profile(true, 0)], 128);
+        assert_eq!(PROFILES[profile(true, 999)], 128);
+        assert_eq!(PROFILES[profile(false, 192)], 0);
+    }
 
     fn page(flags: u8, segs: &[u8], body: &[u8]) -> Vec<u8> {
         let mut p = b"OggS".to_vec();

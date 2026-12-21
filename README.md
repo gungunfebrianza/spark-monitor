@@ -37,7 +37,7 @@ over an SSH tunnel at home, or over Tailscale from anywhere, including your phon
 | 🔍 **Sharp text** | Tiles with few colours (text on a plain background, menus, icons) go out as lossless PNG: sharp at once and usually several times smaller. Other areas that stop changing are re-sent once at high quality with full colour (4:4:4). |
 | 🎬 **GPU video mode** | H.264 from NVENC (x264 fallback), decoded in the browser with WebCodecs. Use it for video and fast motion. |
 | 📶 **Adapts to the network** | Auto quality follows the measured round trip. At most two frames are in flight, so a slow link drops frames instead of building up lag. |
-| 🔊 **Sound** | Desktop audio as Opus, played with a ~60 ms jitter buffer. |
+| 🔊 **Sound** | Listen to the Spark’s default output in the background or pause the picture for audio-only streaming. |
 | 📋 **Clipboard** | Two-way, including large copies (X11 INCR), plus a history of recent copies from either side (kept in memory only). |
 | 📁 **Files** | Drop files on the window to upload them. Download from `~/Downloads`. |
 | 📈 **Monitor** | CPU, GPU, memory, temperatures, power, network and disk graphs, plus top processes and overheating warnings. |
@@ -66,6 +66,29 @@ over an SSH tunnel at home, or over Tailscale from anywhere, including your phon
 | 📷 **Pair by QR code** | *⋯ › Pair a phone* shows a QR code; scanning it signs the phone in once, within 5 minutes. No token to copy. |
 | 👆 **App icon shortcuts** | Long-press the installed app: *Unlock*, *Screenshot*, *Restart desktop*, *Monitor: PC*. |
 | 💤 **Free when idle** | With nobody connected, it uses 0% CPU and frees its frame buffers. |
+
+## Listen from a PC or Mac
+
+Play a file or browser tab on the Spark. Open the speaker button in Spark Monitor
+and choose **Start listening**. All applications playing through the default output
+are audible, including notifications. Volume changes apply only to this browser.
+Use **Audio only** to pause the picture and **Show desktop** to restore it.
+The remote session stays connected. Stop listening or disconnect when finished.
+
+Background playback is enabled by default. Browsers may suspend tabs during
+sleep or require a click on **Retry** after waking. The speaker panel shows
+the current stream format, capture errors and automatic retry status.
+
+Balanced uses 128 kbps Opus. Choose 48, 64, 192 or 256 kbps, or use Auto
+to adapt to sustained changes in network round-trip time. PCM uses 1,536 kbps
+and is also the fallback when the browser cannot decode Opus.
+
+On the Spark, use ffmpeg with PulseAudio and libopus support and a running
+PulseAudio or PipeWire Pulse session. Install `pactl` (Ubuntu package
+`pulseaudio-utils`) for headless setup. If `pactl list short sinks` succeeds
+with no outputs, listening creates a virtual stereo sink for the audio session.
+Existing outputs, including Dummy Output, are preserved. If the stream is silent,
+check the application's output routing and mute settings on the Spark.
 
 ## Screenshots
 
@@ -430,7 +453,7 @@ running, the tab says how to start it.
 | Control | What it does |
 |---|---|
 | **Auto / Fast / Balanced / Sharp / Video** | Picks the image mode. Auto adapts to your network; Video uses H.264. |
-| 🔈 | Turns desktop sound on or off. |
+| 🔈 | Open desktop audio controls for listening, local volume and stream quality. |
 | **Keys ▾** | Your shortcuts (editable), plus keys your own computer would catch: Super, Alt+Tab, Alt+F4, Ctrl+Alt+T, Super+L, PrtSc, F11, Esc, Ctrl+Alt+Del. |
 | 📈 / 📁 | Opens the Monitor or Files panel. |
 | **⋯** | Phone mode, phone screen, *Tell me when…*, replay, monitor input, follow a window, pop-out, rescue shell, data saver, resolution, clipboard buttons, lossless PNG screenshot, redraw, pair a phone, install as app, launchers. |

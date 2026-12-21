@@ -303,6 +303,18 @@
   body.m.land:not(.barup) #mbtns { bottom: 58px; }
   td .bell { background: none; border: 0; cursor: pointer; padding: 0 2px; filter: grayscale(1); opacity: .4; }
   td .bell.on { filter: none; opacity: 1; }
+  #sound { background:var(--raise); color:var(--text); width:min(360px,94vw); border:1px solid var(--line); border-radius:14px; padding:20px; }
+  #sound::backdrop { background:#0008; }
+  #sound header, #sound label, #sound footer { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:16px; }
+  #sound strong { font-size:16px; }
+  #sound input { accent-color:var(--accent); }
+  #sound input[type=range] { flex:1; min-width:0; }
+  #sound button, #sound select, #return-screen { background:var(--bar); border:1px solid var(--line); padding:9px; border-radius:7px; cursor:pointer; }
+  #sound #listen { background:var(--accent); color:var(--bg); font-weight:bold; flex:1; }
+  #sound footer { margin:0; }
+  #sound-status { line-height:1.5; padding:12px; background:var(--bg); border-radius:7px; overflow-wrap:anywhere; }
+  #return-screen { position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); }
+  body.listening #view { visibility:hidden; pointer-events:none; }
 </style>
 </head>
 <body>
@@ -330,7 +342,7 @@
     <option value="video" title="Hardware H.264 video: best for video and fast motion">Video</option>
   </select>
   <span id="ctl" hidden></span>
-  <button class="tb" id="b-audio" title="Play desktop sound"><svg class="i" viewBox="0 0 16 16"><path d="M2 6h3l4-3v10L5 10H2z"/><path id="snd-waves" d="M11.5 5.5a3.5 3.5 0 0 1 0 5M13.5 3.5a6.5 6.5 0 0 1 0 9" opacity=".35"/></svg></button>
+  <button class="tb" id="b-audio" title="Desktop audio settings" aria-label="Desktop audio settings" aria-haspopup="dialog"><svg class="i" viewBox="0 0 16 16"><path d="M2 6h3l4-3v10L5 10H2z"/><path id="snd-waves" d="M11.5 5.5a3.5 3.5 0 0 1 0 5M13.5 3.5a6.5 6.5 0 0 1 0 9" opacity=".35"/></svg></button>
   <button class="tb" id="b-kbd" title="Keyboard" hidden><svg class="i" viewBox="0 0 16 16"><rect x="1.5" y="4" width="13" height="8.5" rx="1.5"/><path d="M4 7h.01M6.5 7h.01M9 7h.01M11.5 7h.01M5 10h6"/></svg><span class="lbl m-only">Keyboard</span></button>
   <button class="tb" id="b-keys" title="Shortcuts"><span class="d-only">Keys ▾</span><svg class="i m-only" viewBox="0 0 16 16"><path d="M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z"/></svg><span class="lbl m-only">Keys</span></button>
   <button class="tb" id="b-monitor" title="System monitor"><svg class="i" viewBox="0 0 16 16"><path d="M1.5 9h3l2-5 3 8 2-4h3"/></svg><span class="lbl m-only">Monitor</span></button>
@@ -399,6 +411,21 @@
   </div>
 </div>
 
+<dialog id="sound" aria-labelledby="sound-title">
+  <header><strong id="sound-title">Desktop audio</strong><button id="sound-close">Done</button></header>
+  <label>Local volume <input id="volume" type="range" min="0" max="100"><output id="volume-value"></output></label>
+  <label>Quality <select id="sound-quality">
+    <option value="auto">Auto · network</option><option value="48">Data saver · 48 kbps</option>
+    <option value="64">Voice · 64 kbps</option><option value="128">Balanced · 128 kbps</option>
+    <option value="192">Music high · 192 kbps</option><option value="256">Music ultra · 256 kbps</option>
+    <option value="pcm">PCM · 1,536 kbps</option>
+  </select></label>
+  <label>Play in background <input type="checkbox" id="background-audio"></label>
+  <label>Audio only · pause picture <input type="checkbox" id="audio-only"></label>
+  <p id="sound-status" role="status">Off · Plays the Spark’s default output</p>
+  <footer><button id="listen">Start listening</button><button id="retry-sound" hidden>Retry</button></footer>
+</dialog>
+<button id="return-screen" hidden>Audio only · Show desktop</button>
 <div id="view"><canvas id="screen" tabindex="0" width="1280" height="720"></canvas></div>
 <button id="landbtn" title="Show the bar">⋯</button>
 <img id="rcur" alt="" hidden>
@@ -535,7 +562,7 @@ const coarse = matchMedia("(pointer: coarse)").matches;
 const mobile = coarse && Math.min(screen.width, screen.height) < 600;
 if (mobile) document.body.classList.add("m");
 const settings = Object.assign({ fit: true, cmdCtrl: isMac, mode: "auto", res: "native", panel: null, tab: "monitor", touch: "trackpad",
-  phone: "off", phoneAuto: false, saver: "auto", mbtn: true },
+  volume: 100, soundQuality: "128", backgroundAudio: true, phone: "off", phoneAuto: false, saver: "auto", mbtn: true },
   lsJSON("sm-settings", {}));
 if (settings.mode === "video" && !hasVideo) settings.mode = "auto";
 const save = () => lsSet("sm-settings", JSON.stringify(settings));
@@ -1076,32 +1103,80 @@ const audio = {
       const u = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
       try { await this.actx.audioWorklet.addModule(u); } finally { URL.revokeObjectURL(u); }
       this.worklet = new AudioWorkletNode(this.actx, "sm-ring", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
-      this.worklet.connect(this.actx.destination);
+      this.worklet.connect(this.gain);
     } catch { this.worklet = null; }
   },
+  only: false, generation: 0, failures: 0, fallback: false,
+  active() { return this.on && (!document.hidden || settings.backgroundAudio); },
+  status(message) { $("sound-status").textContent = message; },
+  picture(only) {
+    this.only = only;
+    releaseAll();
+    document.body.classList.toggle("listening", only);
+    $("audio-only").checked = only;
+    $("return-screen").hidden = !only;
+    view_.update();
+  },
   async toggle() {
-    if (this.on) { this.on = false; send({ t: "audio", on: false }); this.stopPlayback(); }
-    else {
-      this.actx = this.actx || new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
-      await this.actx.resume();
-      await this.ensureWorklet();
-      this.on = true; this.request();
+    this.on = !this.on;
+    if (!this.on) {
+      this.picture(false);
+      send({ t: "audio", on: false });
+      this.stopPlayback();
     }
     $("b-audio").classList.toggle("on", this.on);
     $("snd-waves").setAttribute("opacity", this.on ? "1" : ".35");
+    $("listen").textContent = this.on ? "Stop listening" : "Start listening";
+    $("retry-sound").hidden = !this.on;
     settings.audio = this.on; save();
+    if (this.on) await this.request();
+  },
+  bitrate() {
+    if (settings.soundQuality !== "auto") return Number(settings.soundQuality) || 128;
+    return rtt > 180 ? 48 : rtt > 80 ? 128 : 192;
   },
   async request() {
-    if (this.actx && this.actx.state === "suspended") this.actx.resume().catch(() => {});
-    let opus = false;
-    if ("AudioDecoder" in window) {
-      opus = await AudioDecoder.isConfigSupported({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 })
-        .then((r) => r.supported).catch(() => false);
+    clearTimeout(this.retry);
+    const id = ++this.generation;
+    if (!this.active()) return;
+    try {
+      if (!this.actx || this.actx.state === "closed") {
+        this.actx = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+        this.gain = this.actx.createGain();
+        this.gain.gain.value = settings.volume / 100;
+        this.gain.connect(this.actx.destination);
+        this.actx.onstatechange = () => {
+          if (this.active() && this.actx.state !== "running") this.status("Playback paused by browser. Click Retry.");
+        };
+      }
+      this.status("Connecting… Click Retry if playback is blocked.");
+      await this.actx.resume();
+      await this.ensureWorklet();
+      const opus = settings.soundQuality !== "pcm" && !this.fallback && "AudioDecoder" in window &&
+        await AudioDecoder.isConfigSupported({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 })
+          .then(r => r.supported).catch(() => false);
+      if (id !== this.generation || !this.active()) return;
+      this.target = this.bitrate();
+      send({ t: "audio", on: true, opus, kbps: this.target });
+    } catch (e) {
+      if (id === this.generation) this.status("Cannot start audio. Click Retry. " + e.message);
     }
-    send({ t: "audio", on: true, opus });
+  },
+  failed(reason) {
+    if (!this.active()) return;
+    this.codec = null;
+    clearTimeout(this.retry);
+    const delay = Math.min(30, 2 ** ++this.failures);
+    this.status(reason + " · Retrying in " + delay + "s");
+    if (this.failures === 1) toast(reason, "bad");
+    this.retry = setTimeout(() => this.request(), delay * 1000);
   },
   onInfo(m) {
-    if (m.error) { toast(`No sound: ${m.error}`, "bad"); this.on && this.toggle(); return; }
+    if (!this.active() || !this.actx) return;
+    if (m.error) return this.failed(m.error);
+    this.format = m.codec.toUpperCase() + " · " + m.kbps + " kbps · 48 kHz stereo";
+    this.status("Waiting for audio · " + this.format);
+    this.started = false;
     this.codec = m.codec; this.playAt = 0; this.ts = 0;
     if (this.worklet) this.worklet.port.postMessage(null);
     if (this.dec) try { this.dec.close(); } catch {}
@@ -1119,7 +1194,7 @@ const audio = {
           } finally { d.close(); }
           if (ch.length) this.play(ch);
         },
-        error: (e) => console.error("audio decoder", e),
+        error: () => { this.fallback = true; this.failed("Opus decoding failed. Switching to PCM"); },
       });
       this.dec.configure({ codec: "opus", sampleRate: m.rate, numberOfChannels: m.ch });
     }
@@ -1137,6 +1212,12 @@ const audio = {
     }
   },
   play(ch) {
+    if (!this.active() || !this.codec) return;
+    if (!this.started) {
+      this.started = true;
+      this.failures = 0;
+      this.status(this.format);
+    }
     if (this.worklet) {
       const l = ch[0], r = ch[1] || ch[0];
       const tr = l === r ? [l.buffer] : [l.buffer, r.buffer];
@@ -1146,7 +1227,7 @@ const audio = {
     const a = this.actx, n = ch[0].length;
     const buf = a.createBuffer(ch.length, n, 48000);
     ch.forEach((c, i) => buf.copyToChannel(c, i));
-    const src = a.createBufferSource(); src.buffer = buf; src.connect(a.destination);
+    const src = a.createBufferSource(); src.buffer = buf; src.connect(this.gain);
     const now = a.currentTime;
     // Small jitter buffer; jump back if we drift too far behind or ahead.
     if (this.playAt < now + 0.01 || this.playAt > now + 0.35) this.playAt = now + 0.06;
@@ -1154,6 +1235,10 @@ const audio = {
     this.playAt += n / 48000;
   },
   stopPlayback() {
+    ++this.generation;
+    clearTimeout(this.retry);
+    this.codec = null;
+    this.status(!this.on ? "Off" : this.active() ? "Disconnected · Waiting to reconnect" : "Paused in background");
     this.playAt = 0;
     if (this.worklet) this.worklet.port.postMessage(null);
     if (this.dec) try { this.dec.close(); } catch {}
@@ -1161,7 +1246,38 @@ const audio = {
     if (this.actx && this.actx.state === "running") this.actx.suspend().catch(() => {});
   },
 };
-$("b-audio").onclick = () => audio.toggle();
+$("b-audio").onclick = () => $("sound").showModal();
+$("sound-close").onclick = () => $("sound").close();
+$("listen").onclick = () => audio.toggle();
+$("retry-sound").onclick = () => audio.request();
+$("volume").value = settings.volume;
+$("volume-value").value = settings.volume + "%";
+$("volume").oninput = e => {
+  settings.volume = Number(e.target.value);
+  $("volume-value").value = settings.volume + "%";
+  if (audio.gain) audio.gain.gain.value = settings.volume / 100;
+  save();
+};
+$("sound-quality").value = settings.soundQuality;
+$("sound-quality").onchange = e => {
+  settings.soundQuality = e.target.value; save();
+  audio.fallback = false;
+  if (audio.on) audio.request();
+};
+$("background-audio").checked = settings.backgroundAudio;
+$("background-audio").onchange = e => { settings.backgroundAudio = e.target.checked; save(); };
+$("audio-only").onchange = e => {
+  audio.picture(e.target.checked);
+  if (audio.only && !audio.on) audio.toggle();
+};
+$("return-screen").onclick = () => audio.picture(false);
+// Require two consecutive samples before changing encoders.
+setInterval(() => {
+  if (!audio.active() || audio.codec !== "opus" || settings.soundQuality !== "auto") return;
+  const rate = audio.bitrate();
+  if (rate !== audio.target && rate === audio.previousRate) audio.request();
+  audio.previousRate = rate;
+}, 10000);
 
 // ---------- image mode ----------
 function applyMode() {
@@ -2035,9 +2151,9 @@ document.querySelectorAll("#keybar [data-mod]").forEach((b) => b.onclick = () =>
 const view_ = {
   sentPause: null, lock: null,
   update() {
-    const paused = (document.hidden && !pip.win) || (mobile && !$("panel").hidden);
+    const paused = audio.only || (document.hidden && !pip.win) || (mobile && !$("panel").hidden);
     if (paused !== view_.sentPause && ws && ws.readyState === 1) { view_.sentPause = paused; send({ t: "pause", on: paused }); }
-    view_.wake(!document.hidden);
+    view_.wake(!document.hidden && !audio.only);
     mouseBtns.update();
   },
   // Keep the phone's screen on while it shows the Spark.
@@ -2050,8 +2166,9 @@ const view_ = {
 };
 document.addEventListener("visibilitychange", () => {
   view_.update();
-  // Sound stops with the picture, and comes back with it.
-  if (audio.on) { if (document.hidden) { send({ t: "audio", on: false }); audio.stopPlayback(); } else audio.request(); }
+  if (!audio.on) return;
+  if (!audio.active()) { send({ t: "audio", on: false }); audio.stopPlayback(); }
+  else if (!document.hidden && (!settings.backgroundAudio || audio.actx?.state !== "running")) audio.request();
 });
 
 // ---------- data saver ----------
@@ -3198,6 +3315,7 @@ function evdev(code) {
   return c;
 }
 function inRemote(e) {
+  if (audio.only || $("sound").open) return false;
   if (document.querySelector("#replay, .dlg, #region")) return false;
   return !$("overlay").classList.contains("show") && !e.target.closest("select, input, textarea, .menu, #panel");
 }

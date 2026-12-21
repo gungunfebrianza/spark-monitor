@@ -57,8 +57,8 @@ for _ in $(seq 50); do curl -s -o /dev/null "$E2E_URL/" && break; sleep 0.1; don
 sleep 3   # the target window and the first replay picture
 
 export HOME_E2E="$E2E_DIR/home" E2E_DISPLAY=":$DISP"
-SUITES=("${@:-api page draw doctor extras more phone seedreel}")
-[ $# -eq 0 ] && SUITES=(api page draw doctor extras more phone seedreel)
+SUITES=("${@:-api page draw doctor extras more phone seedreel audio}")
+[ $# -eq 0 ] && SUITES=(api page draw doctor extras more phone seedreel audio)
 FAILED=0
 for s in "${SUITES[@]}"; do
   echo "== $s"
