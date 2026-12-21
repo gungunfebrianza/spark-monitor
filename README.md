@@ -90,6 +90,24 @@ with no outputs, listening creates a virtual stereo sink for the audio session.
 Existing outputs, including Dummy Output, are preserved. If the stream is silent,
 check the application's output routing and mute settings on the Spark.
 
+## Play music from Files
+
+Use **▶** next to a track in **Files** to play it on your PC or Mac. **+** adds a
+track to the queue and starts playback if the queue was empty. Clicking the
+filename still downloads it. Desktop audio can stay off. Playback happens
+in your browser, independently of other viewers and the Spark’s speakers.
+
+Drag the track title to move the player. **−** collapses it, **↗** opens the
+controls in a separate window, and **×** stops playback and clears the queue.
+Keep the original tab open. Use **Queue** to reorder or remove tracks.
+Media keys work through the browser’s Media Session support.
+
+MP3, FLAC, WAV, AAC, M4A, Ogg and Opus files in Downloads stream directly
+using a four-hour link scoped to the selected filename. After expiry, select
+the track again. Embedded tags and cover art use ffprobe and ffmpeg.
+If the browser cannot decode a track, the Spark tries to convert it to
+MP3 before playback (up to 64 MiB of output and two minutes of conversion).
+
 ## Screenshots
 
 <p align="center">

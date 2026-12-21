@@ -411,6 +411,44 @@
   </div>
 </div>
 
+<style id="music-style">
+#music { position:fixed; bottom:calc(var(--barh,32px) + 18px); left:16px; z-index:19; width:min(365px,calc(100vw - 32px)); background:#191e25; border:1px solid #38414b; border-radius:15px; padding:12px; color:#ebeff3; font:13px/1.4 system-ui,sans-serif; box-shadow:0 10px 32px #0008; max-height:75vh; overflow:auto; box-sizing:border-box; }
+#music [hidden] { display:none }
+#music .row { display:flex; align-items:center; gap:5px }
+#music button,.track-btn { border:0; background:transparent; color:inherit; font:inherit; min-width:26px; min-height:28px; border-radius:7px; cursor:pointer; padding:4px }
+#music button:hover,.track-btn:hover { background:#ffffff18 }
+#music button:disabled { opacity:.35; cursor:default }
+#music .track-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:left }
+#music .drag { cursor:grab; touch-action:none; margin:0 4px; }
+#music small { color:#a2aebe; display:block }
+#music .cover { width:42px; height:42px; border-radius:8px; background:#2e4021 center/cover; display:grid; place-items:center; font-size:21px; color:#ade262 }
+#music .time { margin:8px 0; font:11px monospace; color:#abb4c1 }
+#music input { accent-color:#91cc3d; flex:1; min-width:0; width:60px; cursor:pointer }
+#music .play { background:#91cc3d; color:#0f1706; width:33px; height:33px; border-radius:50% }
+#music .queue { max-height:155px; overflow:auto; margin-top:9px; border-top:1px solid #38414b; padding-top:6px }
+#music .active,.track-btn { color:#a3d957 }
+#music.compact .expand { display:none }
+#music.detached { position:static; width:100%; max-height:100vh; border:0; box-shadow:none }
+</style>
+<section id="music" aria-label="Music player" hidden>
+  <div class="row">
+    <div class="cover">♫</div>
+    <div class="track-name drag"><strong></strong><small class="track-name"></small></div>
+    <button class="play" title="Play">▶</button>
+    <button class="collapse" title="Collapse">−</button>
+    <button class="pop" title="Pop out">↗</button>
+    <button class="stop" title="Stop and clear queue">×</button>
+  </div>
+  <div class="expand">
+    <div class="row time"><span>0:00</span><input class="seek" aria-label="Seek" type="range" min="0" max="0" step=".1" value="0"><span>0:00</span></div>
+    <div class="row">
+      <button class="prev" title="Previous track">⏮</button><button class="next" title="Next track">⏭</button>
+      <button class="list">Queue</button>
+      <button class="mute" title="Mute">Volume</button><input class="level" type="range" min="0" max="100" aria-label="Music volume">
+    </div>
+    <div class="queue" hidden></div>
+  </div>
+</section>
 <dialog id="sound" aria-labelledby="sound-title">
   <header><strong id="sound-title">Desktop audio</strong><button id="sound-close">Done</button></header>
   <label>Local volume <input id="volume" type="range" min="0" max="100"><output id="volume-value"></output></label>
@@ -522,6 +560,7 @@
   <div class="body files" id="tab-files" hidden>
     <div class="btnrow"><button class="tb" id="f-up">Upload files…</button><button class="tb" id="f-reload">Refresh</button></div>
     <div class="note" style="color:var(--dim);margin:8px 0;line-height:1.4">Or drop files anywhere on this window. They go to <span id="f-dir">~/Downloads</span> on the Spark.</div>
+    <div class="note" id="file-music-hint" hidden>▶ Play here · + Add to queue · Click the name to download</div>
     <div id="uploads"></div>
     <table><thead><tr><th>Name</th><th class="n">Size</th><th class="n">Modified</th></tr></thead><tbody id="files"></tbody></table>
     <input type="file" id="f-input" multiple hidden>
@@ -1702,6 +1741,216 @@ const seedreel = {
   },
 };
 
+// Keep the audio element in this tab even when the controls move to a pop-out.
+const music = (() => {
+  const box = $("music"), find = s => box.querySelector(s);
+  const media = new Audio(), session = navigator.mediaSession;
+  const queue = [];
+  let current = null, popup = null, cover = null, fallback = null, request = null;
+  const fmt = t => Math.floor(t / 60) + ":" + String(Math.floor(t % 60)).padStart(2, "0");
+  const note = text => find("small").textContent = text;
+  const index = () => queue.indexOf(current);
+  const label = () => [current.artist, current.album].filter(Boolean).join(" · ") || "Playing from Downloads";
+  function timeline() {
+    const duration = Number.isFinite(media.duration) ? media.duration : 0;
+    find(".seek").max = duration;
+    find(".seek").value = media.currentTime;
+    find(".time span").textContent = fmt(media.currentTime);
+    find(".time span:last-child").textContent = fmt(duration);
+  }
+  function render() {
+    find(".prev").disabled = index() <= 0;
+    find(".next").disabled = index() >= queue.length - 1;
+    find(".list").textContent = "Queue · " + queue.length;
+    const list = find(".queue");
+    list.replaceChildren();
+    queue.forEach((track, i) => {
+      const row = el("div", "row" + (track === current ? " active" : ""));
+      function button(text, title, action, disabled = false) {
+        const b = el("button", "", text);
+        b.title = title; b.disabled = disabled; b.onclick = action; row.append(b);
+        return b;
+      }
+      button(track.title, track.name, () => select(track)).className = "track-name";
+      const move = delta => { queue.splice(i, 1); queue.splice(i + delta, 0, track); render(); };
+      button("↑", "Move up", () => move(-1), !i);
+      button("↓", "Move down", () => move(1), i === queue.length - 1);
+      button("×", "Remove", () => {
+        queue.splice(i, 1);
+        if (track !== current) render();
+        else if (queue.length) select(queue[i] || queue[i - 1]);
+        else stop();
+      });
+      list.append(row);
+    });
+    fit();
+  }
+  function release() {
+    request?.abort();
+    media.onerror = null; media.pause(); media.removeAttribute("src"); media.load();
+    if (cover) URL.revokeObjectURL(cover);
+    if (fallback) URL.revokeObjectURL(fallback);
+    cover = fallback = null;
+    find(".cover").style.backgroundImage = "";
+    find(".cover").textContent = "♫";
+  }
+  function stop() {
+    current = null; queue.length = 0; release(); box.hidden = true; find(".queue").replaceChildren();
+    popup?.close();
+    if (session) {
+      session.metadata = null;
+      for (const action of Object.keys(actions)) try { session.setActionHandler(action, null); } catch {}
+    }
+  }
+  function metadata() {
+    find("strong").textContent = current.title;
+    if (!media.paused && media.readyState >= 2) note(label());
+    if (session && window.MediaMetadata) session.metadata = new MediaMetadata({
+      title: current.title, artist: current.artist, album: current.album,
+      artwork: cover ? [{ src: cover, type: "image/jpeg" }] : [],
+    });
+    render();
+  }
+  async function info(track, kind, signal) {
+    const r = await api("/api/files/music-info?" + new URLSearchParams({ name: track.name, kind }), { signal });
+    if (!r.ok) throw Error("Cannot load " + kind);
+    return kind === "tags" ? r.json() : r.blob();
+  }
+  async function describe(track, signal) {
+    const data = await info(track, "tags", signal);
+    if (signal.aborted) return;
+    for (const part of [data.format, ...(data.streams || [])]) {
+      for (const [k,v] of Object.entries(part?.tags || {})) {
+        const key = k.toLowerCase();
+        if (["artist", "album", "title"].includes(key) && v) track[key] = v;
+      }
+    }
+    metadata();
+    if (!data.streams?.some(s => s.disposition?.attached_pic)) return;
+    const blob = await info(track, "cover", signal);
+    if (signal.aborted) return;
+    cover = URL.createObjectURL(blob);
+    find(".cover").textContent = "";
+    find(".cover").style.backgroundImage = "url(" + cover + ")";
+    metadata();
+  }
+  function play() {
+    media.play().catch(e => {
+      if (e.name === "NotAllowedError") note("Press Play to start");
+    });
+  }
+  async function select(track) {
+    if (!track) return;
+    release(); current = track; request = new AbortController();
+    const { signal } = request;
+    box.hidden = false;
+    note("Loading…"); metadata(); timeline();
+    if (session) for (const [action, handler] of Object.entries(actions)) {
+      try { session.setActionHandler(action, handler); } catch {}
+    }
+    describe(track, signal).catch(() => {}); // Tags and cover art are optional.
+    try {
+      const r = await api("/api/ticket", { method: "POST", signal, headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: "music", name: track.name }) });
+      if (!r.ok) throw Error();
+      const { ticket } = await r.json();
+      if (signal.aborted) return;
+      media.onerror = async () => {
+        if (signal.aborted || !media.error) return;
+        if (fallback || media.error.code === 2) return note("Playback failed · Press Play to retry");
+        note("Converting to MP3…");
+        try {
+          const blob = await info(track, "fallback", signal);
+          if (signal.aborted) return;
+          fallback = URL.createObjectURL(blob);
+          media.src = fallback; play();
+        } catch { if (!signal.aborted) note("Cannot convert track · Press Play to retry"); }
+      };
+      media.src = "/api/files/music?ticket=" + encodeURIComponent(ticket);
+      play();
+    } catch { if (!signal.aborted) note("Unavailable · Press Play to retry"); }
+  }
+  const actions = {
+    play: () => media.error || !media.getAttribute("src") ? select(current) : play(),
+    pause: () => media.pause(),
+    previoustrack: () => select(queue[index() - 1]),
+    nexttrack: () => select(queue[index() + 1]),
+    seekto: e => { if (Number.isFinite(media.duration)) media.currentTime = e.seekTime; },
+  };
+  media.onended = () => {
+    if (index() < queue.length - 1) actions.nexttrack();
+    else note("Queue finished · Press Play to replay");
+  };
+  media.ontimeupdate = media.ondurationchange = timeline;
+  media.onplaying = () => { if (current) note(label()); };
+  media.onplay = media.onpause = () => {
+    find(".play").textContent = media.paused ? "▶" : "Ⅱ";
+    find(".play").title = media.paused ? "Play" : "Pause";
+  };
+  find(".play").onclick = () => media.paused ? actions.play() : media.pause();
+  find(".prev").onclick = actions.previoustrack;
+  find(".next").onclick = actions.nexttrack;
+  find(".stop").onclick = stop;
+  find(".seek").oninput = e => { media.currentTime = Number(e.target.value); };
+  media.volume = Math.min(100, Math.max(0, Number(settings.musicVolume ?? 85) || 0)) / 100;
+  find(".level").value = Math.round(media.volume * 100);
+  find(".level").oninput = e => {
+    settings.musicVolume = Number(e.target.value); save();
+    media.muted = false; media.volume = settings.musicVolume / 100;
+  };
+  media.onvolumechange = () => find(".mute").textContent = media.muted ? "Unmute" : "Volume";
+  find(".mute").onclick = () => { media.muted = !media.muted; };
+  find(".list").onclick = () => { find(".queue").hidden = !find(".queue").hidden; fit(); };
+  find(".collapse").onclick = e => {
+    const small = box.classList.toggle("compact");
+    e.currentTarget.title = small ? "Expand" : "Collapse";
+    e.currentTarget.textContent = small ? "+" : "−"; fit();
+  };
+  function place(x, y) {
+    box.style.bottom = "auto";
+    box.style.left = Math.max(0, Math.min(x, innerWidth - box.offsetWidth)) + "px";
+    box.style.top = Math.max(0, Math.min(y, innerHeight - box.offsetHeight)) + "px";
+  }
+  function fit() {
+    if (popup || box.hidden || !box.style.top) return;
+    place(box.offsetLeft, box.offsetTop);
+  }
+  addEventListener("resize", fit);
+  const drag = find(".drag");
+  drag.onpointerdown = e => {
+    if (popup) return;
+    const x = e.clientX - box.offsetLeft, y = e.clientY - box.offsetTop;
+    drag.setPointerCapture(e.pointerId);
+    drag.onpointermove = ev => place(ev.clientX - x, ev.clientY - y);
+    drag.onlostpointercapture = () => { drag.onpointermove = null; };
+  };
+  find(".pop").onclick = () => {
+    if (popup) return popup.close();
+    popup = window.open("", "_blank", "popup,width=390,height=340");
+    if (!popup) return toast("Allow pop-ups to open the music player.", "warn");
+    const d = popup.document;
+    d.title = "Spark Music";
+    d.head.append($("music-style").cloneNode(true));
+    d.body.style.cssText = "margin:0;background:#191e25";
+    d.body.append(box); box.classList.add("detached");
+    find(".pop").title = "Return to desktop";
+    popup.addEventListener("pagehide", () => {
+      popup = null; document.body.append(box); box.classList.remove("detached");
+      find(".pop").title = "Pop out"; fit();
+    }, { once: true });
+  };
+  addEventListener("pagehide", () => popup?.close());
+  function add(name, now) {
+    const track = { name, title: name.replace(/\.[^.]+$/, ""), artist: "", album: "" };
+    const existing = now && queue.find(item => item.name === name);
+    if (!existing) queue.push(track);
+    if (now || !current) select(existing || track);
+    else { render(); toast("Added to queue", "good"); }
+    if (popup) popup.focus();
+  }
+  return { add, stop };
+})();
+
 // ---------- files ----------
 const files = {
   async load() {
@@ -1710,6 +1959,7 @@ const files = {
     const j = await r.json();
     $("f-dir").textContent = j.dir;
     const tb = $("files"); tb.innerHTML = "";
+    $("file-music-hint").hidden = true;
     if (!j.files.length) tb.innerHTML = `<tr><td colspan="3" style="color:var(--dim)">The folder is empty.</td></tr>`;
     for (const f of j.files) {
       const tr = document.createElement("tr");
@@ -1729,6 +1979,14 @@ const files = {
         dl.click();
       };
       const td = document.createElement("td"); td.className = "name"; td.append(a);
+      if (/\.(mp3|flac|wav|aac|m4a|ogg|oga|opus)$/i.test(f.name)) {
+        $("file-music-hint").hidden = false;
+        const play = el("button", "track-btn", "▶"), add = el("button", "track-btn", "+");
+        play.title = "Play " + f.name; add.title = "Queue " + f.name;
+        play.onclick = () => music.add(f.name, true);
+        add.onclick = () => music.add(f.name, false);
+        td.prepend(play, add);
+      }
       const size = document.createElement("td"); size.className = "n"; size.textContent = fmtBytes(f.size);
       const when = document.createElement("td"); when.className = "n"; when.textContent = ago(f.mtime);
       tr.append(td, size, when); tb.append(tr);
@@ -2619,7 +2877,7 @@ const spark = {
   async forgetMe() {
     await api("/api/session", { method: "DELETE" }).catch(() => {});
     localStorage.removeItem("sm-token"); localStorage.removeItem("sm-kind"); localStorage.removeItem("sm-key-id");
-    token = null; if (ws) { ws.onclose = null; ws.close(); }
+    music.stop(); token = null; if (ws) { ws.onclose = null; ws.close(); }
     askToken("This device is signed out. Paste the access token, or open a link from Spark Deck, to sign in again.");
   },
 };
@@ -3315,7 +3573,7 @@ function evdev(code) {
   return c;
 }
 function inRemote(e) {
-  if (audio.only || $("sound").open) return false;
+  if (audio.only || $("sound").open || e.target.closest("#music")) return false;
   if (document.querySelector("#replay, .dlg, #region")) return false;
   return !$("overlay").classList.contains("show") && !e.target.closest("select, input, textarea, .menu, #panel");
 }

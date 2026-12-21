@@ -64,6 +64,8 @@ pub enum Ticket {
     Login,
     /// Download a file from the Downloads folder in another app (the phone's browser).
     Download(String),
+    /// Reusable for range requests while playing one track.
+    Music(String),
     /// A button in a phone alert.
     Action(String),
     /// A single-use link to a cropped area-watch snapshot JPEG.
@@ -231,6 +233,14 @@ impl Auth {
         let mut m = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
         let (exp, kind) = m.remove(t)?;
         (exp > Instant::now()).then_some(kind)
+    }
+
+    pub fn music_name(&self, key: &str) -> Option<String> {
+        let tickets = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+        match tickets.get(key) {
+            Some((expires, Ticket::Music(name))) if *expires > Instant::now() => Some(name.clone()),
+            _ => None,
+        }
     }
 
     /// Read a non-expired ticket without consuming it (for read-only `WatchSnap` notification

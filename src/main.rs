@@ -27,6 +27,7 @@ mod video;
 mod screenwatch;
 mod seedreel;
 mod shell;
+mod music;
 mod web;
 mod windows;
 
@@ -802,6 +803,8 @@ fn main() -> Result<()> {
             .route("/vendor/addon-fit.mjs", static_file("text/javascript", include_bytes!("../web/vendor/addon-fit.mjs")))
             .route("/vendor/xterm.css", static_file("text/css", include_bytes!("../web/vendor/xterm.css")))
             .route("/api/files", get(web::list_files))
+            .route("/api/files/music", get(music::stream))
+            .route("/api/files/music-info", get(music::info))
             .route("/api/files/download", get(web::download))
             .route("/api/files/upload", post(web::upload).layer(DefaultBodyLimit::disable()))
             .route("/api/screenshot", get(web::screenshot))

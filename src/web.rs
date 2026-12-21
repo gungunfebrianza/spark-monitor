@@ -51,7 +51,7 @@ pub fn downloads_dir() -> PathBuf {
 }
 
 /// A plain file name: no directories, no hidden tricks.
-fn safe_name(name: &str) -> Option<String> {
+pub(crate) fn safe_name(name: &str) -> Option<String> {
     let name = name.rsplit(['/', '\\']).next()?.trim();
     if name.is_empty() || name == "." || name == ".." || name.contains('\0') || name.len() > 255 {
         return None;
@@ -132,7 +132,7 @@ fn content_disposition(name: &str) -> String {
 }
 
 /// Read a file as a stream of chunks without loading it into memory.
-fn tokio_stream_from_file(file: tokio::fs::File) -> impl futures_util::Stream<Item = std::io::Result<Vec<u8>>> {
+pub(crate) fn tokio_stream_from_file(file: impl tokio::io::AsyncRead + Unpin) -> impl futures_util::Stream<Item = std::io::Result<Vec<u8>>> {
     futures_util::stream::unfold(file, |mut f| async move {
         use tokio::io::AsyncReadExt;
         let mut buf = vec![0u8; 256 * 1024];
@@ -619,6 +619,10 @@ pub async fn ticket(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q
         "link" => (Ticket::Login, 600),
         // "Pair a phone": a QR code on this screen, scanned by the phone. Signs in once.
         "pair" => (Ticket::Login, 300),
+        "music" => match req.name.as_deref().and_then(safe_name) {
+            Some(n) if crate::music::mime(&n).is_some() => (Ticket::Music(n), 4 * 3600),
+            _ => return err(StatusCode::BAD_REQUEST, "bad track name"),
+        },
         "download" => match req.name.as_deref().and_then(safe_name) {
             Some(n) => (Ticket::Download(n), 60),
             None => return err(StatusCode::BAD_REQUEST, "bad file name"),
